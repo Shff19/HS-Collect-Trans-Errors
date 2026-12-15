@@ -1,5 +1,21 @@
 # Translation Errors · 修改历史
 
+## 1.3.0 · 2026-12-15 · 高密度直采来源、MQM/ESA 结构化与全库 FN/FP 回归闭环
+
+- **高密度公开直采来源与候选预筛（`collector/schema.py`、`collector/extract.py`、`collector/jobs.py`）**：
+  - 新增 4 个公开直采搜索入口：`github_issues`（GitHub Search Issues/PR API）、`hn_algolia`（Hacker News Algolia API）、`stackexchange`（StackExchange 高级搜索 API）与 `arxiv_api`（arXiv Atom 公开接口，优先 HTML / `/abs/` 而非 `.pdf`），全部走现有 `Fetcher` 与 `robots.txt` / 限流冷却机制；社区与学术入口不回退至泛新闻 RSS。
+  - 新增低成本抓取前候选预筛排序（`score_candidate` / `prioritize_candidates`），在保持指定 `page_urls` 置顶的前提下，优先抓取含错译信号词与高密度技术社区域名的页面。
+  - 新增通用 **MQM / ESA TSV 导入器**（`parse_tsv`）及诊断 JSONL 扩展（`collector/knowledge_import.py`、`collector/knowledge.py`），保留 `error_spans`、`severity`、`prev_context`、`next_context`、`license` 与文件哈希出处，全部以 `pending` 入库。
+- **保留归属只读建议、MQM 核心字段与近似去重（`collector/schema.py`、`collector/extract.py`、`collector/store.py`、`collector/knowledge.py`）**：
+  - LLM 抽取的权威归属字段 `translation_origin / tool_name / model_name` 仍严格归零待复核，同时在 `suggested_origin / suggested_tool_name / suggested_model_name` 中保留只读建议，供复核页一键采纳并在确认正文引文后人工保存。
+  - 案例与知识条目补齐可选字段 `severity`（`minor / major / critical / unknown`）、`error_spans`、`prev_context`、`next_context`。
+  - 在知识整理阶段新增基于纯标准库字符 3-gram Jaccard 相似度的轻量级近似去重聚类（`similar_group_id` / `similar_count`），不自动删除任何记录、不递增版本号、不破坏既有已启用规则审批。
+- **扩展确定性检测器、全库 FN/FP 回归评测、盲区反驱与 DPO 导出（`collector/rules_engine.py`、`collector/knowledge.py`、`collector/datasets.py`、`collector/app.py`）**：
+  - 新增 5 种纯本地有界确定性检测器：`instruction_leakage`（指令泄漏/对话腔）、`refusal_pattern`（过度拒答/安全拦截）、`repetition_loop`（复读/退化循环）、`length_ratio_anomaly`（长度异常膨胀/截断）、`terminology_violation`（术语必需词/禁用词）。
+  - 升级 `dry_run_detector` 与 `dry_run_rule`：增加跨领域负样本误报压测（`global_fp_rate`）、严重度加权召回（`weighted_recall_hint`）、严重/重大召回（`critical_major_recall`）及结构化 `fn_items` / `fp_items` 错题列表。
+  - 新增 `POST /api/knowledge/benchmark`（全库检查器套件回归与 FN 漏检热点榜）、`POST /api/knowledge/blindspot-plan`（按漏检热点生成手动定向采集计划，默认 `enabled=false` 不自动联网）、`POST /api/knowledge/challenge-seeds`（基于库内模式的纯本地确定性对抗测试种子生成，`synthetic=true`）与 `GET /api/export/dpo`（防泄漏、仅已复核非生产案例的 DPO/ORPO 偏好对 JSONL 导出）。
+- **工作台前端同步更新（`web/app.js`、`web/knowledge.js`）**：采集计划接入 4 个公开直采入口；复核页支持 `suggested_*` 一键采纳与 `severity / error_spans / prev_context / next_context`；知识页支持 10 种检测器配置、全库回归 FN 热点榜、按盲区生成计划、对抗种子生成、`.tsv` 导入预览与 DPO 导出。
+
 ## 1.2.0 · 2026-12-08 · LLM 错译系统数据库与规则落地闭环
 
 - **LLM 特有错误分类扩展（`collector/taxonomy.py`）**：升级至 `local_mapping_v2`（完全保留 v1 全部 40 个分类代码），新增 6 个 LLM 翻译常见失败模式子类：`accuracy.instruction_leakage`（指令泄漏 / 对话腔）、`accuracy.refusal`（过度拒答 / 安全拦截）、`accuracy.repetition_loop`（复读 / 退化循环）、`accuracy.over_polishing`（过度润色 / 语义漂移）、`language.script_variant`（语种 / 简繁混杂）、`style.context_coherence`（跨句指代断裂），并为全部 46 个子类配置默认推荐的 5 级工程干预层级（`MITIGATION_LAYERS` / `RECOMMENDED_LAYERS`）。

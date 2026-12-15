@@ -23,6 +23,23 @@ ERROR_TYPES = {
 }
 ORIGINS = {"human": "人工翻译", "mt": "MT", "ai": "AI / LLM", "mixed": "人机混合", "unknown": "未知"}
 STATUSES = {"pending": "待复核", "verified": "已复核", "rejected": "已否决"}
+SEVERITIES = {"minor": "轻微", "major": "重大", "critical": "严重", "unknown": "未知"}
+SEARCH_PROVIDERS = (
+    "none", "google_news_rss", "bing_news", "bing_web", "gdelt",
+    "github_issues", "hn_algolia", "stackexchange", "arxiv_api",
+)
+
+_SEVERITY_ALIASES = {
+    "minor": "minor", "轻微": "minor", "低": "minor", "low": "minor",
+    "major": "major", "重大": "major", "中": "major", "medium": "major", "high": "major",
+    "critical": "critical", "严重": "critical", "致命": "critical", "fatal": "critical", "severe": "critical",
+    "unknown": "unknown", "未知": "unknown", "未提供": "unknown", "": "unknown",
+}
+
+
+def normalize_severity(value: str | None) -> str:
+    key = str(value or "").strip().casefold()
+    return _SEVERITY_ALIASES.get(key, "unknown")
 
 
 def now():
@@ -115,7 +132,7 @@ class Plan(Contract):
     def valid(self):
         if self.start_date and self.end_date and self.start_date > self.end_date:
             raise ValueError("开始日期不能晚于结束日期。")
-        if self.search not in ("none", "google_news_rss", "bing_news", "bing_web", "gdelt"):
+        if self.search not in SEARCH_PROVIDERS:
             raise ValueError("请选择有效的搜索方式。")
         if not re.fullmatch(r"[a-zA-Z]{2}-[a-zA-Z]{2}", self.search_market):
             raise ValueError("搜索市场格式为 zh-CN / en-US / ja-JP。")
@@ -175,6 +192,29 @@ class CaseData(Contract):
     attribution_quote: str = Field(default="", max_length=6000)
     analysis_quote: str = Field(default="", max_length=6000)
     context: str = Field(default="", max_length=4000)
+    severity: str = "unknown"
+    error_spans: list[str] = Field(default_factory=list, max_length=20)
+    prev_context: str = Field(default="", max_length=2000)
+    next_context: str = Field(default="", max_length=2000)
+
+    @field_validator("error_spans", mode="before")
+    @classmethod
+    def clean_spans(cls, value):
+        if value is None or value == "":
+            return []
+        if isinstance(value, str):
+            value = [part for part in re.split(r"[\r\n|;；]+", value) if part.strip()]
+        if not isinstance(value, list):
+            raise ValueError("错误片段须为字符串列表。")
+        cleaned = []
+        for item in value:
+            text = str(item or "").strip()
+            if not text:
+                continue
+            if len(text) > 500:
+                raise ValueError("单条错误片段不能超过 500 字符。")
+            cleaned.append(text)
+        return list(dict.fromkeys(cleaned))
 
     @model_validator(mode="after")
     def valid(self):
@@ -183,6 +223,8 @@ class CaseData(Contract):
                 raise ValueError("语言请使用 en / zh-CN / ja 等代码，未知用 unknown。")
         if self.content_type not in CONTENT_TYPES or self.translation_origin not in ORIGINS or self.error_type not in ERROR_TYPES:
             raise ValueError("案例分类无效。")
+        if self.severity not in SEVERITIES:
+            raise ValueError("严重度无效。")
         return self
 
 
