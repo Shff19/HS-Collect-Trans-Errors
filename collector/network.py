@@ -332,7 +332,7 @@ class Fetcher:
                 raise FetchError(f"来源返回 HTTP {status}。")
             content_type = headers.get("content-type", "text/html")
             media = content_type.split(";", 1)[0].strip().lower()
-            if media not in ("text/html", "application/xhtml+xml", "text/plain", "application/json", "text/xml", "application/xml", "application/rss+xml", "application/atom+xml"):
-                raise FetchError("仅支持 HTML、纯文本、RSS/Atom 和 JSON；此来源不是可读取文本。")
+            if media not in ("text/html", "application/xhtml+xml", "text/plain", "application/json", "text/xml", "application/xml", "application/rss+xml", "application/atom+xml", "application/pdf"):
+                raise FetchError("仅支持 HTML、纯文本、RSS/Atom、JSON 和受控 PDF；此来源不是可读取文本。")
             return Page(current, data, content_type)
         raise FetchError("网页重定向次数过多。")

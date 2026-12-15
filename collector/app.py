@@ -17,13 +17,15 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import Field
 
 from . import VERSION
+from .active_probe import run_active_probe
 from .analytics import build_analytics_matrix
 from .datasets import csv_export, dpo_jsonl, research_jsonl, safe_csv_cell, training_assignments, training_zip
 from .exports_rules import build_eval_pairs_jsonl, build_prompt_pack, build_rule_spec_package
-from .extract import grounded_case, probe_model_settings
+from .extract import grounded_case, labelled_cases, markdown_table_cases, probe_model_settings
 from .guard import LocalGuard
 from .jobs import Runner
 from .knowledge import Knowledge
+from .media_extract import extract_image_ocr, extract_pdf_text
 from .production import PRODUCTION_APPROVALS, checklist_package, production_record, strip_preview
 from .rules_engine import DETECTOR_MODES
 from .schema import (
@@ -31,6 +33,7 @@ from .schema import (
     CaseData, Contract, ModelSettings, Plan, Review,
 )
 from .secrets import protect, public_settings
+from .semantic_qa import dual_track_evaluate, evaluate_gemba_mqm, evaluate_neural_qe
 from .store import Conflict, Missing, Store, encode, public_run
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -133,6 +136,42 @@ class ChallengeSeedsRequest(Contract):
     taxonomy_code: str = Field(default="", max_length=100)
     limit: int = Field(default=30, ge=1, le=200)
     format: str = Field(default="json", max_length=16)
+
+
+class SemanticEvalRequest(Contract):
+    mode: str = Field(default="gemba_mqm", max_length=30)
+    pair: str = Field(default="", max_length=40)
+    domain: str = Field(default="", max_length=100)
+    taxonomy_code: str = Field(default="", max_length=100)
+    only_reviewed: bool = False
+    limit: int = Field(default=10, ge=1, le=30)
+    qe_url: str = Field(default="", max_length=1000)
+    qe_threshold: float = Field(default=0.7, ge=0.05, le=0.99)
+    include_deterministic: bool = True
+    items: list[dict] = Field(default_factory=list, max_length=30)
+
+
+class ActiveProbeRequest(Contract):
+    pair: str = Field(default="", max_length=40)
+    taxonomy_code: str = Field(default="", max_length=100)
+    limit: int = Field(default=5, ge=1, le=20)
+    seeds: list[dict] = Field(default_factory=list, max_length=20)
+    targets: list[dict] = Field(min_length=1, max_length=4)
+    disagreement_threshold: float = Field(default=0.45, ge=0.05, le=0.95)
+    run_semantic_judge: bool = False
+    save_observed: bool = False
+
+
+class MediaPdfRequest(Contract):
+    filename: str = Field(default="paper.pdf", min_length=1, max_length=200)
+    content_base64: str = Field(min_length=1, max_length=17 * 1024 * 1024)
+    max_pages: int = Field(default=25, ge=1, le=25)
+
+
+class MediaOcrRequest(Contract):
+    filename: str = Field(default="screenshot.png", min_length=1, max_length=200)
+    content_base64: str = Field(min_length=1, max_length=12 * 1024 * 1024)
+    mode: str = Field(default="auto", max_length=20)
 
 
 class RuleSpecUpdate(Contract):
@@ -525,6 +564,79 @@ def _knowledge_routes(app, store, knowledge):
                 headers={"Content-Disposition": 'attachment; filename="translation-challenge-seeds.jsonl"'},
             )
         return payload
+
+    @app.post("/api/knowledge/semantic-eval")
+    def knowledge_semantic_eval(body: SemanticEvalRequest):
+        mode = (body.mode or "gemba_mqm").strip().lower()
+        if mode not in ("gemba_mqm", "neural_qe"):
+            raise ValueError("语义评测模式仅支持 gemba_mqm 或 neural_qe。")
+        with store.connect() as conn:
+            conn.execute("BEGIN")
+            if body.items:
+                eval_items = body.items[:body.limit]
+            else:
+                eval_items = []
+                for item in knowledge._evaluation_items(conn, body.pair, None, body.taxonomy_code, body.only_reviewed, ordered=True):
+                    if body.domain and body.domain.lower() not in str(item.get("domain") or "").lower():
+                        continue
+                    eval_items.append(item)
+                    if len(eval_items) >= body.limit:
+                        break
+            detectors = []
+            if body.include_deterministic:
+                for rule in store.all("knowledge_rule", conn):
+                    if not rule.get("stale") and rule.get("status") != "retired" and rule.get("detector"):
+                        detectors.append(rule["detector"])
+        if mode == "gemba_mqm":
+            sem_report = evaluate_gemba_mqm(store.setting(), eval_items, max_calls=body.limit)
+        else:
+            if not body.qe_url:
+                raise ValueError("neural_qe 模式须提供本机或 HTTPS 神经 QE 服务地址（qe_url）。")
+            sem_report = evaluate_neural_qe(body.qe_url, eval_items, threshold=body.qe_threshold, max_items=body.limit)
+        dual = dual_track_evaluate(eval_items, detectors=detectors, semantic_results=sem_report["results"]) if body.include_deterministic else None
+        return {**sem_report, "dual_track": dual}
+
+    @app.post("/api/knowledge/active-probe")
+    def knowledge_active_probe(body: ActiveProbeRequest):
+        seeds = body.seeds
+        if not seeds:
+            seeds = knowledge.generate_challenge_seeds(pair=body.pair, taxonomy_code=body.taxonomy_code, limit=body.limit)["items"]
+        if not seeds:
+            raise ValueError("当前范围内没有可用于主动探针的种子样本；请先录入或提供自定义 seeds。")
+        return run_active_probe(
+            knowledge,
+            seeds=seeds,
+            targets=body.targets,
+            settings=store.setting(),
+            disagreement_threshold=body.disagreement_threshold,
+            max_probes=body.limit,
+            run_semantic_judge=body.run_semantic_judge,
+            save_observed=body.save_observed,
+        )
+
+    @app.post("/api/media/extract-pdf")
+    def media_extract_pdf(body: MediaPdfRequest):
+        try:
+            content = base64.b64decode(body.content_base64, validate=True)
+        except (ValueError, binascii.Error) as exc:
+            raise ValueError("PDF 文件编码无效，请重新选择文件。") from exc
+        doc = extract_pdf_text(content, max_pages=body.max_pages)
+        candidates = [*markdown_table_cases(doc["text"])[:30], *labelled_cases(doc["text"])[:30]]
+        return {
+            **doc,
+            "filename": body.filename.replace("\\", "/").split("/")[-1][:200],
+            "candidates": candidates,
+            "candidate_count": len(candidates),
+            "honesty": "PDF 提取结果仅作本地审阅与线索预览，不自动写入案例库或知识库。",
+        }
+
+    @app.post("/api/media/ocr")
+    def media_ocr(body: MediaOcrRequest):
+        try:
+            content = base64.b64decode(body.content_base64, validate=True)
+        except (ValueError, binascii.Error) as exc:
+            raise ValueError("图片文件编码无效，请重新选择文件。") from exc
+        return extract_image_ocr(content, body.filename, mode=body.mode, settings=store.setting())
 
     @app.post("/api/knowledge/import/preview")
     def preview_import(body: KnowledgeUpload):
