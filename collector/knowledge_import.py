@@ -14,7 +14,7 @@ import zipfile
 from collections import Counter
 from datetime import date, datetime
 
-from .schema import public_url
+from .schema import normalize_severity, public_url
 
 
 MAX_FILE_BYTES = 20 * 1024 * 1024
@@ -341,6 +341,169 @@ def _jsonl_str(obj: dict, *keys: str) -> str:
     return ""
 
 
+def _parse_spans(value) -> list[str]:
+    if value is None or value == "":
+        return []
+    if isinstance(value, list):
+        items = [_text(v) for v in value]
+    elif isinstance(value, str):
+        items = [_text(v) for v in re.split(r"[\r\n|;；]+", value)]
+    else:
+        raise ValueError("error_spans 须为文本或字符串列表。")
+    cleaned = [item[:500] for item in items if item]
+    return list(dict.fromkeys(cleaned))[:20]
+
+
+_TSV_ALIASES = {
+    "source_text": ("source", "src", "source_text", "source_seg", "source_segment", "原文", "原文（source）"),
+    "translated_text": ("target", "hypothesis", "hyp", "translation", "mt", "output", "translated_text", "bad_translation", "错误译文", "错误译文（mt输出）"),
+    "corrected_text": ("reference", "ref", "corrected", "corrected_text", "good_translation", "post_edit", "pe", "正确译文", "正确译法/建议（reference）"),
+    "error_spans": ("error_span", "error_spans", "span", "spans", "错误片段"),
+    "severity": ("severity", "severity_original", "error_severity", "严重程度", "严重度"),
+    "error_l1": ("category", "error_type", "error_l1", "dimension", "mqm_category", "错误类型（一级）"),
+    "error_l2": ("subcategory", "subtype", "error_l2", "taxonomy_code", "mqm_subcategory", "错误类型（二级）"),
+    "model_reported": ("system", "model", "model_name", "model_reported", "mt_system", "模型", "模型/系统"),
+    "pair": ("pair", "language_pair", "lp", "lang_pair", "语种对", "语对"),
+    "source_lang": ("source_lang", "src_lang", "sl", "源语言"),
+    "target_lang": ("target_lang", "tgt_lang", "tl", "目标语言"),
+    "domain": ("domain", "content_type", "genre", "行业领域"),
+    "context": ("context", "prompt", "prompt_context", "语境"),
+    "prev_context": ("prev_context", "prev_source", "previous_context", "上文"),
+    "next_context": ("next_context", "next_source", "following_context", "下文"),
+    "explanation": ("note", "explanation", "reason", "comment", "error_analysis", "错误说明", "问题说明"),
+    "prevention": ("prevention", "mitigation", "预防建议"),
+    "source_url": ("source_url", "url", "参考链接"),
+    "source_title": ("source_title", "title", "dataset", "来源标题"),
+    "license": ("license", "licence", "许可"),
+    "record_date": ("date", "record_date", "记录日期"),
+    "external_id": ("id", "doc_id", "seg_id", "segment_id", "external_id", "case_id", "编号"),
+    "entry_type": ("entry_type",),
+}
+
+
+def parse_tsv(content: bytes, filename: str) -> dict:
+    """Read UTF-8 MQM / ESA TSV evaluation tables as unverified knowledge items."""
+    filename, digest = _content(content, filename)
+    try:
+        text = content.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError("TSV 必须使用 UTF-8 编码。") from exc
+    if _CONTROL.search(text):
+        raise ValueError("TSV 含无效控制字符。")
+    reader = csv.reader(io.StringIO(text), delimiter="\t")
+    items, errors, scanned, col_map = [], [], 0, None
+    alias_lookup = {
+        alias.casefold(): canonical
+        for canonical, aliases in _TSV_ALIASES.items()
+        for alias in aliases
+    }
+    try:
+        for row_number, values in enumerate(reader, 1):
+            if len(values) > MAX_COLUMNS:
+                raise ValueError("TSV 最多 64 列。")
+            if col_map is None:
+                if not any(v.strip() for v in values):
+                    continue
+                detected = {}
+                for idx, raw_name in enumerate(values):
+                    norm = re.sub(r"\s+", "_", raw_name.strip()).casefold()
+                    raw_cf = raw_name.strip().casefold()
+                    canonical = alias_lookup.get(raw_cf) or alias_lookup.get(norm)
+                    if canonical and canonical not in detected:
+                        detected[canonical] = idx
+                if "source_text" in detected and "translated_text" in detected:
+                    col_map = detected
+                    continue
+                if row_number >= 5:
+                    break
+                continue
+            if not any(v.strip() for v in values):
+                continue
+            scanned += 1
+            if scanned > MAX_ROWS:
+                raise ValueError("单次导入最多 20,000 条。")
+            try:
+                def cell(key):
+                    idx = col_map.get(key)
+                    return _text(values[idx]) if idx is not None and idx < len(values) else ""
+
+                source_text = cell("source_text")
+                translated_text = cell("translated_text")
+                if not source_text or not translated_text:
+                    raise ValueError("缺少必填原文（source）或错误译文（target / hypothesis）。")
+                raw_pair = cell("pair")
+                raw_src_lang = cell("source_lang")
+                raw_tgt_lang = cell("target_lang")
+                if raw_pair:
+                    norm_pair = re.sub(r"(?i)^([a-z]{2,3}(?:-[a-z0-9]{2,8})*)-([a-z]{2,3}(?:-[a-z0-9]{2,8})*)$", r"\1>\2", raw_pair)
+                    src_lang, tgt_lang, pair, src_orig, tgt_orig = _pair(norm_pair, raw_src_lang, raw_tgt_lang)
+                    pair_orig = raw_pair
+                elif raw_src_lang and raw_tgt_lang:
+                    raw_combined = f"{raw_src_lang}>{raw_tgt_lang}"
+                    src_lang, tgt_lang, pair, src_orig, tgt_orig = _pair(raw_combined, raw_src_lang, raw_tgt_lang)
+                    pair_orig = raw_combined
+                else:
+                    src_lang, tgt_lang, pair, src_orig, tgt_orig, pair_orig = "unknown", "unknown", "unknown>unknown", "", "", ""
+                raw_url = cell("source_url")
+                url = public_url(raw_url) if raw_url else ""
+                entry_type = cell("entry_type").lower() or "reported"
+                if entry_type not in ("observed", "reported", "reconstructed", "pattern", "statistical", "source_note"):
+                    raise ValueError("无法识别记录性质 entry_type。")
+                sev_raw = cell("severity") or "未知"
+                license_note = cell("license")
+                spans = _parse_spans(cell("error_spans"))
+                items.append({
+                    "entry_type": entry_type,
+                    "source_lang": src_lang,
+                    "target_lang": tgt_lang,
+                    "pair": pair,
+                    "source_lang_original": src_orig,
+                    "target_lang_original": tgt_orig,
+                    "pair_original": pair_orig,
+                    "error_l1": cell("error_l1"),
+                    "error_l2": cell("error_l2"),
+                    "domain": cell("domain"),
+                    "source_text": source_text,
+                    "translated_text": translated_text,
+                    "corrected_text": cell("corrected_text"),
+                    "explanation": cell("explanation"),
+                    "prevention": cell("prevention"),
+                    "context": cell("context"),
+                    "prev_context": cell("prev_context")[:2000],
+                    "next_context": cell("next_context")[:2000],
+                    "error_spans": spans,
+                    "severity": normalize_severity(sev_raw),
+                    "severity_original": sev_raw,
+                    "model_reported": cell("model_reported"),
+                    "source_title": cell("source_title") or f"MQM/ESA TSV 导入：{filename}",
+                    "source_url": url,
+                    "license": license_note,
+                    "record_date": cell("record_date"),
+                    "frequency": "未知",
+                    "citation_kind": f"MQM/ESA 基准导入（{license_note}）" if license_note else "MQM/ESA 基准导入",
+                    "source_status": "",
+                    "status_original": "",
+                    "intake_version": "mqm-tsv-v1",
+                    "external_id": cell("external_id"),
+                    "provenance": {
+                        "file": filename,
+                        "file_sha256": digest,
+                        "sheet": "TSV",
+                        "row": row_number,
+                        "external_id": cell("external_id"),
+                    },
+                })
+            except ValueError as exc:
+                errors.append({"sheet": "TSV", "row": row_number, "message": str(exc)})
+    except csv.Error as exc:
+        raise ValueError("TSV 结构无效。") from exc
+    if col_map is None:
+        raise ValueError("没有识别到 MQM/ESA TSV 表头；须至少包含 source（原文）与 target/hypothesis（译文）列。")
+    if not scanned:
+        raise ValueError("TSV 文件无数据行。")
+    return _result(items, errors, ["TSV"], [], scanned, filename, digest)
+
+
 def parse_jsonl(content: bytes, filename: str) -> dict:
     """Read UTF-8 JSONL LLM translation evaluation logs as unverified knowledge items."""
     filename, digest = _content(content, filename)
@@ -387,8 +550,12 @@ def parse_jsonl(content: bytes, filename: str) -> dict:
             entry_type = _jsonl_str(obj, "entry_type").lower() or "observed"
             if entry_type not in ("observed", "reported", "reconstructed", "pattern", "statistical", "source_note"):
                 raise ValueError("无法识别记录性质 entry_type，请明确后重新导入。")
-            l1 = _jsonl_str(obj, "error_l1", "error_type", "dimension", "错误类型（一级）")
-            l2 = _jsonl_str(obj, "error_l2", "taxonomy_code", "subtype", "错误类型（二级）")
+            l1 = _jsonl_str(obj, "error_l1", "error_type", "dimension", "category", "错误类型（一级）")
+            l2 = _jsonl_str(obj, "error_l2", "taxonomy_code", "subtype", "subcategory", "错误类型（二级）")
+            sev_raw = _jsonl_str(obj, "severity_original", "severity", "严重程度") or "未知"
+            raw_spans = obj.get("error_spans") if "error_spans" in obj else obj.get("error_span")
+            spans = _parse_spans(raw_spans)
+            license_note = _jsonl_str(obj, "license", "licence", "许可")
             items.append({
                 "entry_type": entry_type,
                 "source_lang": src_lang,
@@ -406,12 +573,17 @@ def parse_jsonl(content: bytes, filename: str) -> dict:
                 "explanation": _jsonl_str(obj, "explanation", "error_analysis", "reason", "note", "错误说明"),
                 "prevention": _jsonl_str(obj, "prevention", "mitigation", "预防建议"),
                 "context": _jsonl_str(obj, "context", "prompt_context", "prompt", "语境"),
+                "prev_context": _jsonl_str(obj, "prev_context", "prev_source", "上文")[:2000],
+                "next_context": _jsonl_str(obj, "next_context", "next_source", "下文")[:2000],
+                "error_spans": spans,
+                "severity": normalize_severity(sev_raw),
                 "model_reported": _jsonl_str(obj, "model_reported", "model", "model_name", "system", "模型"),
                 "source_title": _jsonl_str(obj, "source_title", "title", "来源标题") or f"JSONL 评测导入：{filename}",
                 "source_url": url,
+                "license": license_note,
                 "record_date": _jsonl_str(obj, "record_date", "date", "记录日期"),
                 "frequency": _jsonl_str(obj, "frequency", "出现频率") or "未知",
-                "severity_original": _jsonl_str(obj, "severity_original", "severity", "严重程度") or "未知",
+                "severity_original": sev_raw,
                 "citation_kind": _jsonl_str(obj, "citation_kind") or ("实测 LLM 评测导入" if entry_type == "observed" else "JSONL 资料导入"),
                 "source_status": "",
                 "status_original": "",

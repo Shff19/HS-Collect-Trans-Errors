@@ -133,3 +133,43 @@ def training_zip(selected_count, assignments):
         write_lines("provenance.jsonl", provenance)
         write_lines("reviewed-cases.jsonl", ({"schema_version": 1, **case} for case, _, _ in assignments))
     return output.getvalue()
+
+
+def dpo_jsonl(cases, universe=None) -> bytes:
+    """Export leakage-free DPO/ORPO preference pairs (chosen vs rejected) from verified non-production cases."""
+    assignments = training_assignments(cases, universe)
+    rows = []
+    seen = set()
+    for case, group, split in assignments:
+        key = (
+            case["source_lang"].lower(),
+            normalized(case["source_text"]),
+            case["target_lang"].lower(),
+            normalized(case["corrected_text"]),
+            normalized(case["translated_text"]),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        prompt_obj = {
+            "source_language": case["source_lang"],
+            "target_language": case["target_lang"],
+            "source": case["source_text"],
+        }
+        rows.append({
+            "schema_version": 1,
+            "format": "dpo-orpo-v1",
+            "split": split,
+            "case_id": case["id"],
+            "group": hashlib.sha256(group.encode()).hexdigest()[:16],
+            "source_lang": case["source_lang"],
+            "target_lang": case["target_lang"],
+            "error_type": case.get("error_type", "other"),
+            "severity": case.get("severity", "unknown"),
+            "prompt": json.dumps(prompt_obj, ensure_ascii=False),
+            "chosen": case["corrected_text"],
+            "rejected": case["translated_text"],
+            "source_text": case["source_text"],
+            "source_urls": list(dict.fromkeys(e["url"] for e in case.get("evidence") or [])),
+        })
+    return json_lines(rows)

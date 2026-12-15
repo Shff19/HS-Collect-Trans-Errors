@@ -14,7 +14,7 @@ from .schema import ModelSettings, Plan, normalized, now
 
 _CASE_LIST_FIELDS = (
     "id", "status", "instance_kind", "source_lang", "target_lang", "region", "content_type",
-    "source_text", "translated_text", "corrected_text", "error_type", "translation_origin",
+    "source_text", "translated_text", "corrected_text", "error_type", "severity", "translation_origin",
     "tool_name", "model_name", "source_url", "source_title", "published_date", "analysis_basis",
 )
 

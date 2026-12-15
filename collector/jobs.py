@@ -11,7 +11,7 @@ from pydantic import ValidationError
 
 from .extract import (
     article_document, discovery_entries, grounded_case, labelled_cases,
-    markdown_table_cases, model_cases, search_urls,
+    markdown_table_cases, model_cases, prioritize_candidates, search_urls,
 )
 from .knowledge import Knowledge
 from .network import Cancelled, Fetcher, RateLimited
@@ -238,9 +238,9 @@ class Runner:
                 prior["title"] = item["title"]
             if not prior.get("published_date") and item.get("published_date"):
                 prior.update(published_date=item["published_date"], date_basis=item["date_basis"])
-        ctx.candidates = list(unique.values())
+        ctx.candidates = prioritize_candidates(list(unique.values()), pin_urls=set(plan["page_urls"]))
         ctx.counts["discovered"] = len(unique)
-        ctx.log(f"发现 {len(unique)} 个候选网址。")
+        ctx.log(f"发现 {len(unique)} 个候选网址（已按错译信号与高密度来源预筛排序）。")
         if not unique and ctx.counts["errors"]:
             ctx.log("未取得候选网址。请编辑采集计划，填写允许抓取的 RSS / 网页或更换搜索入口后重试；模型 API 只负责正文提取。")
 
@@ -249,7 +249,7 @@ class Runner:
         # search provider failed; a valid empty feed is not a source failure.
         plan = ctx.plan
         providers = [plan["search"]]
-        if plan["search"] != "none":
+        if plan["search"] in ("google_news_rss", "bing_news", "bing_web", "gdelt"):
             providers += [p for p in ("bing_news", "gdelt") if p != plan["search"]]
         for index, provider in enumerate(providers):
             urls = search_urls({**plan, "search": provider})
@@ -263,10 +263,11 @@ class Runner:
 
     def _query_provider(self, ctx, provider, urls):
         succeeded = False
+        parser_kind = provider if provider in ("gdelt", "github_issues", "hn_algolia", "stackexchange", "arxiv_api") else "rss"
         for url in urls:
             ctx.checkpoint()
             try:
-                ctx.candidates.extend(discovery_entries(ctx.fetcher.get(url), "gdelt" if provider == "gdelt" else "rss"))
+                ctx.candidates.extend(discovery_entries(ctx.fetcher.get(url), parser_kind))
                 self.knowledge.record_source(url)
                 succeeded = True
                 ctx.discovery_succeeded = True

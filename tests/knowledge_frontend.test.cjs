@@ -555,3 +555,47 @@ test("analytics filter drafts keep the applied scope until submitted", async () 
   await app.knowledge.renderView(app.ctx.api);
   assert.ok(app.calls.some(call => call.url === "/api/analytics/matrix?scope=all&origin=unknown"));
 });
+
+test("v1.3 new detectors, benchmark FN hotspots, blindspot plan, challenge seeds and TSV import", async () => {
+  const app = start((url, method) => {
+    if (url === "/api/knowledge/benchmark" && method === "POST") {
+      return {
+        summary:{detectors_count:2,evaluated_bad:5,caught_errors:3,missed_errors:2,recall_hint:0.6,weighted_recall_hint:0.5,critical_major_recall:0.5,evaluated_good:4,false_positives:0,global_fp_rate:0},
+        fn_hotspots:[{pair:"en>zh",domain:"legal",taxonomy_code:"accuracy.omission",label:"遗漏",total:2,caught:0,missed:2,fn_rate:1.0,critical_major_missed:1}],
+        honesty:"离线回归提示",
+      };
+    }
+    if (url === "/api/knowledge/blindspot-plan" && method === "POST") return {id:"bp1",name:"盲区反驱 · accuracy.omission · en>zh"};
+    if (url === "/api/knowledge/challenge-seeds" && method === "POST") return {count:2,items:[{mutation_type:"negation_flip",pair:"en>zh",taxonomy_code:"accuracy.omission",source_text:"Do not proceed",expected_trap:"极性翻转"}],honesty:"合成探针"};
+    if (url === "/api/knowledge/import/preview" && method === "POST") return {preview_id:"p-tsv",summary:{valid:1,rows:1},errors:[],samples:[]};
+    return {id:"r1",version:2};
+  });
+  const detail = app.knowledge.ruleDetail({id:"r1",version:1,detector:{mode:"terminology_violation",source_term:"token",required_terms:["令牌"],forbidden_terms:["代币"]}});
+  for (const mode of ["instruction_leakage","refusal_pattern","repetition_loop","length_ratio_anomaly","terminology_violation"]) {
+    assert.match(detail, new RegExp(`value="${mode}"`));
+  }
+  const spec = form("knowledge-rule-spec",{detector_mode:"terminology_violation",source_term:"token",required_terms:"令牌, 凭证",forbidden_terms:"代币",ignore_case:"on",reviewer:"甲",review_note:"术语检查",mitigation_layers:["post_deterministic"]},{id:"r1",version:"1"});
+  await app.knowledge.handleSubmit(spec,app.ctx);
+  const putCall = app.calls.find(c => c.method === "PUT" && c.url.endsWith("/spec"));
+  assert.deepEqual(JSON.parse(JSON.stringify(putCall.body.detector)),{mode:"terminology_violation",source_term:"token",required_terms:["令牌","凭证"],forbidden_terms:["代币"],ignore_case:true});
+
+  // Analytics benchmark -> FN hotspots -> blindspot plan -> challenge seeds
+  await app.knowledge.handleClick({dataset:{knowledgeTab:"analytics"}},app.ctx);
+  await app.knowledge.handleClick({dataset:{knowledgeAction:"run-benchmark"}},app.ctx);
+  const htmlAfterBench = await app.knowledge.renderView(app.ctx.api);
+  assert.match(htmlAfterBench,/漏检热点榜/);
+  assert.match(htmlAfterBench,/accuracy\.omission/);
+  await app.knowledge.handleClick({dataset:{knowledgeAction:"blindspot-plan",pair:"en>zh",code:"accuracy.omission",domain:"legal"}},app.ctx);
+  const bpCall = app.calls.find(c => c.url === "/api/knowledge/blindspot-plan");
+  assert.equal(bpCall.body.search,"github_issues");
+  assert.equal(bpCall.body.use_llm,false);
+  await app.knowledge.handleClick({dataset:{knowledgeAction:"generate-seeds"}},app.ctx);
+  const htmlAfterSeeds = await app.knowledge.renderView(app.ctx.api);
+  assert.match(htmlAfterSeeds,/本地对抗测试种子/);
+
+  // TSV import accepted
+  const tsvForm = form("knowledge-import",{});
+  tsvForm.querySelector = () => ({files:[{name:"mqm.tsv",size:32,arrayBuffer:async () => new TextEncoder().encode("source\ttarget\na\tb\n").buffer}]});
+  await app.knowledge.handleSubmit(tsvForm,app.ctx);
+  assert.ok(app.calls.some(c => c.url === "/api/knowledge/import/preview" && c.body.filename === "mqm.tsv"));
+});

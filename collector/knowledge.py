@@ -8,8 +8,11 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 
 from .analytics import declared_model
-from .rules_engine import DetectorEvaluation, dry_run_detector, validate_detector
-from .schema import Plan, normalized, now
+from .rules_engine import (
+    DETECTOR_MODES, DetectorEvaluation, _check_single, _compile_detector,
+    dry_run_detector, item_severity, validate_detector,
+)
+from .schema import Plan, normalize_severity, normalized, now
 from .store import Conflict, Missing, encode
 from .taxonomy import MITIGATION_LAYERS, TAXONOMY, classify, classify_case, recommended_layers
 
@@ -33,7 +36,8 @@ _KNOWLEDGE_SOURCE_FIELDS = (
 )
 _ITEM_LIST_FIELDS = (
     "id", "status", "entry_type", "pair", "source_lang", "target_lang", "domain", "source_text",
-    "source_title", "translated_text", "taxonomy_code", "explanation", "unmapped", "require_second_review", "conflicting_sources",
+    "source_title", "translated_text", "taxonomy_code", "explanation", "unmapped",
+    "require_second_review", "conflicting_sources", "severity", "similar_group_id", "similar_count",
 )
 _RULE_LIST_FIELDS = (
     "id", "status", "stale", "scope", "taxonomy_code", "label", "check", "limitations", "prompt_guidance",
@@ -56,6 +60,23 @@ def digest(value):
 def family(text):
     """A diversity hint: number substitutions do not constitute new phenomena."""
     return re.sub(r"\d+(?:[.,]\d+)*", "#", normalized(text).casefold())
+
+
+def _char_ngrams(text: str, n: int = 3) -> set[str]:
+    compact = re.sub(r"\s+", "", str(text or "").casefold())
+    if not compact:
+        return set()
+    if len(compact) <= n:
+        return {compact}
+    return {compact[i:i + n] for i in range(len(compact) - n + 1)}
+
+
+def _jaccard_similarity(a: set[str], b: set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    inter = len(a & b)
+    union = len(a) + len(b) - inter
+    return inter / union if union else 0.0
 
 
 def _reviewers_this_round(reviews):
@@ -92,16 +113,19 @@ class Knowledge:
             return value
 
     def preview(self, content, filename):
-        from .knowledge_import import parse_csv, parse_jsonl, parse_workbook
+        from .knowledge_import import parse_csv, parse_jsonl, parse_tsv, parse_workbook
         filename = filename.replace("\\", "/").split("/")[-1][:200]
-        if filename.lower().endswith(".xlsx"):
+        lower_name = filename.lower()
+        if lower_name.endswith(".xlsx"):
             parsed = parse_workbook(content, filename)
-        elif filename.lower().endswith(".csv"):
+        elif lower_name.endswith(".csv"):
             parsed = parse_csv(content, filename)
-        elif filename.lower().endswith(".jsonl"):
+        elif lower_name.endswith(".tsv"):
+            parsed = parse_tsv(content, filename)
+        elif lower_name.endswith(".jsonl"):
             parsed = parse_jsonl(content, filename)
         else:
-            raise ValueError("仅接受 .xlsx、UTF-8 .csv 或 UTF-8 .jsonl 文件。")
+            raise ValueError("仅接受 .xlsx、UTF-8 .csv、UTF-8 .tsv（MQM/ESA）或 UTF-8 .jsonl 文件。")
         items = []
         for raw in parsed["items"]:
             item = {**raw, **classify(raw.get("error_l1", ""), raw.get("error_l2", "")), "status": "pending", "version": 1, "reviews": []}
@@ -178,7 +202,14 @@ class Knowledge:
         explanation = str(data.get("explanation") or "").strip()
         prevention = str(data.get("prevention") or "").strip()
         context = str(data.get("context") or "").strip()
-        severity = str(data.get("severity_original") or "").strip() or "未知"
+        prev_context = str(data.get("prev_context") or "").strip()[:2000]
+        next_context = str(data.get("next_context") or "").strip()[:2000]
+        raw_spans = data.get("error_spans") or []
+        if isinstance(raw_spans, str):
+            raw_spans = [p.strip() for p in re.split(r"[\r\n|;；]+", raw_spans) if p.strip()]
+        error_spans = list(dict.fromkeys(str(s).strip()[:500] for s in raw_spans if str(s).strip()))[:20]
+        severity_raw = str(data.get("severity_original") or data.get("severity") or "").strip() or "未知"
+        severity = normalize_severity(data.get("severity") or severity_raw)
         code = str(data.get("taxonomy_code") or "").strip()
         if code:
             definition = next((t for t in TAXONOMY if t["code"] == code), None)
@@ -209,13 +240,17 @@ class Knowledge:
             "explanation": explanation,
             "prevention": prevention,
             "context": context,
+            "prev_context": prev_context,
+            "next_context": next_context,
+            "error_spans": error_spans,
+            "severity": severity,
             "model_reported": model_reported,
             "error_l1": data.get("error_l1") or (classification["dimension"] if code else ""),
             "error_l2": data.get("error_l2") or (classification["label"] if code else ""),
             "source_title": str(data.get("source_title") or "").strip() or "本地实测 LLM 错译记录",
             "source_url": "",
             "citation_kind": "实测 LLM 观察记录",
-            "severity_original": severity,
+            "severity_original": severity_raw,
             "frequency": "未知",
             "intake_version": "observed-v1",
             "evidence_verified": False,
@@ -479,8 +514,18 @@ class Knowledge:
             pair = str(pair or scope.get("pair") or "").strip()
             code = str(taxonomy_code or rule.get("taxonomy_code") or "").strip()
             domain = scope.get("domain")
-            items = self._evaluation_items(conn, pair, domain, code, only_reviewed, ordered=True)
-            report = dry_run_detector(detector, items)
+            items = list(self._evaluation_items(conn, pair, domain, code, only_reviewed, ordered=True))
+            in_scope_ids = {item["id"] for item in items}
+            # Cross-domain negative stress test: other library items with a valid good translation.
+            negatives = []
+            for candidate in self._evaluation_items(conn, "", None, "", only_reviewed, ordered=False):
+                if candidate["id"] in in_scope_ids:
+                    continue
+                if candidate.get("corrected_text") and normalized(candidate["corrected_text"]) != normalized(candidate.get("translated_text") or ""):
+                    negatives.append(candidate)
+                    if len(negatives) >= 2000:
+                        break
+            report = dry_run_detector(detector, items, negative_items=negatives)
         report_scope = {"pair": pair, "taxonomy_code": code, "only_reviewed": bool(only_reviewed)}
         if domain is not None:
             report_scope["domain"] = domain
@@ -489,7 +534,7 @@ class Knowledge:
     @staticmethod
     def _evaluation_items(conn, pair="", domain=None, code="", only_reviewed=False, *, ordered=False):
         fields = ("id", "pair", "domain", "taxonomy_code", "status", "model_reported",
-                  "source_text", "translated_text", "corrected_text")
+                  "severity", "severity_original", "source_text", "translated_text", "corrected_text")
         clauses = [
             "kind='knowledge_item'",
             "IFNULL(json_extract(body,'$.status'),'') != 'deprecated'",
@@ -591,7 +636,11 @@ class Knowledge:
                 "domain": case["content_type"], "model_reported": case.get("model_name", ""),
                 "error_l1": case["error_type"], "error_l2": "",
                 "citation_kind": "正文证据案例" if basis in ("source", "manual") else "正文证据案例（分析为" + analysis_label + "）",
-                "severity_original": "未知", "frequency": "未知",
+                "severity": normalize_severity(case.get("severity")),
+                "severity_original": case.get("severity") or "未知", "frequency": "未知",
+                "error_spans": list(case.get("error_spans") or []),
+                "prev_context": case.get("prev_context", ""),
+                "next_context": case.get("next_context", ""),
                 "intake_version": "case-library", "source_case_id": case["id"], "source_case_version": case["version"],
                 "status": {"verified": "reviewed", "rejected": "deprecated"}.get(case["status"], "pending"),
                 "evidence_verified": case["status"] == "verified", "version": old.get("version", 0) + 1,
@@ -708,9 +757,82 @@ class Knowledge:
         previous = json.loads(previous[0]) if previous else {}
         if previous.get("signature") == signature:
             return {**previous, "unchanged": True}
+        self._cluster_similar_items(conn)
         summary = self._build_rules(conn, items)
         return self.store._put(conn, "knowledge_cycle", {"signature": signature, "automatic": automatic, "total": len(items), **summary,
             "unmapped": sum(bool(i.get("unmapped")) for i in items), "status": "completed", "llm_calls": 0})
+
+    def _cluster_similar_items(self, conn, threshold: float = 0.72, max_per_pair: int = 1500):
+        """Tag near-duplicate variants per language pair using char 3-gram Jaccard without deleting records."""
+        rows = conn.execute("""SELECT id, json_extract(body,'$.pair','$.source_text','$.translated_text','$.similar_group_id','$.similar_count')
+            FROM records WHERE kind='knowledge_item'
+            AND IFNULL(json_extract(body,'$.status'),'') != 'deprecated'
+            AND IFNULL(json_extract(body,'$.entry_type'),'') NOT IN ('source_note','statistical')
+            ORDER BY created DESC, rowid DESC""").fetchall()
+        by_pair = defaultdict(list)
+        for item_id, raw in rows:
+            pair, src, tgt, cur_group, cur_count = json.loads(raw)
+            src_s, tgt_s = normalized(src or ""), normalized(tgt or "")
+            if not src_s or not tgt_s:
+                continue
+            by_pair[str(pair or "unknown>unknown").casefold()].append({
+                "id": item_id, "text": f"{src_s} {tgt_s}",
+                "cur_group": cur_group or "", "cur_count": int(cur_count or 0),
+            })
+        updates = []
+        for entries in by_pair.values():
+            subset = entries[:max_per_pair]
+            if len(subset) < 2:
+                for e in subset:
+                    if e["cur_group"] or e["cur_count"]:
+                        updates.append(("", 0, e["id"]))
+                continue
+            grams = [_char_ngrams(e["text"], 3) for e in subset]
+            lengths = [len(g) for g in grams]
+            parent = list(range(len(subset)))
+
+            def find(x):
+                while parent[x] != x:
+                    parent[x] = parent[parent[x]]
+                    x = parent[x]
+                return x
+
+            def union(a, b):
+                ra, rb = find(a), find(b)
+                if ra != rb:
+                    parent[max(ra, rb)] = min(ra, rb)
+
+            for i in range(len(subset)):
+                gi, li = grams[i], lengths[i]
+                if not li:
+                    continue
+                for j in range(i + 1, len(subset)):
+                    lj = lengths[j]
+                    if not lj:
+                        continue
+                    # Upper bound on Jaccard from set sizes avoids unnecessary set intersections.
+                    if min(li, lj) / max(li, lj) < threshold:
+                        continue
+                    if _jaccard_similarity(gi, grams[j]) >= threshold:
+                        union(i, j)
+
+            clusters = defaultdict(list)
+            for idx in range(len(subset)):
+                clusters[find(idx)].append(subset[idx])
+            for members in clusters.values():
+                if len(members) >= 2:
+                    gid = "sim-" + digest(sorted(m["id"] for m in members))[:12]
+                    cnt = len(members)
+                else:
+                    gid, cnt = "", 0
+                for m in members:
+                    if m["cur_group"] != gid or m["cur_count"] != cnt:
+                        updates.append((gid, cnt, m["id"]))
+        for gid, cnt, item_id in updates:
+            conn.execute(
+                "UPDATE records SET body=json_set(body,'$.similar_group_id',?,'$.similar_count',?) WHERE kind='knowledge_item' AND id=?",
+                [gid, cnt, item_id],
+            )
 
     def _build_rules(self, conn, items):
         """Regenerate draft QA checklists for each (pair, domain, taxonomy) group; mark vanished groups stale."""
@@ -830,6 +952,306 @@ class Knowledge:
                 "rules": rules, "cycles": cycles, "last_cycle": cycles[0] if cycles else None,
                 "imports": imports, "unmapped": unmapped, "source_health": health,
                 "entry_type_labels": ENTRY_TYPES, "status_labels": KNOWLEDGE_STATUSES, "rule_status_labels": RULE_STATUSES}
+
+    def benchmark_detectors(self, *, only_active=False, only_reviewed=False, pair="", domain="") -> dict:
+        """Run a full-library detector suite regression and aggregate FN hotspots."""
+        pair_l = str(pair or "").strip().lower()
+        domain_l = str(domain or "").strip().lower()
+        tax_map = {t["code"]: t for t in TAXONOMY}
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            all_rules = self.store.all("knowledge_rule", conn)
+            active_rules = []
+            for rule in all_rules:
+                if rule.get("stale") or rule.get("status") == "retired" or not rule.get("detector"):
+                    continue
+                if only_active and rule.get("status") != "active":
+                    continue
+                scope = rule.get("scope") or {}
+                if pair_l and str(scope.get("pair") or "").lower() != pair_l:
+                    continue
+                if domain_l and domain_l not in str(scope.get("domain") or "").lower():
+                    continue
+                try:
+                    clean_det = validate_detector(rule["detector"])
+                    compiled = _compile_detector(clean_det)
+                except ValueError:
+                    continue
+                active_rules.append((rule, clean_det, compiled))
+
+            items = []
+            for item in self._evaluation_items(conn, pair_l, None, "", only_reviewed, ordered=True):
+                if domain_l and domain_l not in str(item.get("domain") or "").lower():
+                    continue
+                if str(item.get("source_text") or "").strip() and str(item.get("translated_text") or "").strip():
+                    items.append(item)
+
+        eval_bad = caught_bad = eval_good = fp_good = 0
+        weighted_bad = weighted_caught = cm_eval = cm_caught = 0
+        hotspots: dict[tuple[str, str, str], dict] = {}
+        fn_samples, fp_samples = [], []
+        per_rule_evals = {r["id"]: DetectorEvaluation(det, max_samples=0) for r, det, _ in active_rules}
+
+        for item in items:
+            src = str(item.get("source_text") or "").strip()
+            bad = str(item.get("translated_text") or "").strip()
+            good = str(item.get("corrected_text") or "").strip()
+            has_good = bool(good and normalized(good) != normalized(bad))
+            sev = item_severity(item)
+            weight = {"critical": 5, "major": 3}.get(sev, 1)
+            is_cm = sev in ("critical", "major")
+            item_pair = str(item.get("pair") or "unknown>unknown")
+            item_domain = str(item.get("domain") or "")
+            item_code = str(item.get("taxonomy_code") or "unmapped")
+
+            # Determine applicable rules for this item (matching pair if specified on rule).
+            suite_hit_bad = False
+            suite_hit_good = False
+            matched_rules = []
+            for rule, clean_det, compiled in active_rules:
+                rscope = rule.get("scope") or {}
+                rpair = str(rscope.get("pair") or "").lower()
+                if rpair and rpair != "unknown>unknown" and rpair != item_pair.lower():
+                    continue
+                rcode = str(rule.get("taxonomy_code") or "")
+                rdomain = str(rscope.get("domain") or "")
+                in_rule_scope = (not rcode or rcode == item_code) and (not rdomain or rdomain == item_domain)
+                if in_rule_scope:
+                    per_rule_evals[rule["id"]].add(item)
+                elif has_good:
+                    per_rule_evals[rule["id"]].add_negative(item)
+                if _check_single(clean_det, src, bad, compiled):
+                    suite_hit_bad = True
+                    matched_rules.append(rule["id"])
+                if has_good and _check_single(clean_det, src, good, compiled):
+                    suite_hit_good = True
+
+            eval_bad += 1
+            weighted_bad += weight
+            if is_cm:
+                cm_eval += 1
+            if suite_hit_bad:
+                caught_bad += 1
+                weighted_caught += weight
+                if is_cm:
+                    cm_caught += 1
+            elif len(fn_samples) < 20:
+                fn_samples.append({
+                    "id": item["id"], "pair": item_pair, "domain": item_domain,
+                    "taxonomy_code": item_code, "severity": sev,
+                    "source_text": src[:240], "translated_text": bad[:240], "corrected_text": good[:240],
+                })
+            if has_good:
+                eval_good += 1
+                if suite_hit_good:
+                    fp_good += 1
+                    if len(fp_samples) < 20:
+                        fp_samples.append({
+                            "id": item["id"], "pair": item_pair, "domain": item_domain,
+                            "taxonomy_code": item_code, "severity": sev,
+                            "source_text": src[:240], "translated_text": bad[:240], "corrected_text": good[:240],
+                        })
+
+            hkey = (item_pair, item_domain, item_code)
+            bucket = hotspots.get(hkey)
+            if bucket is None:
+                tdef = tax_map.get(item_code, {})
+                bucket = {
+                    "pair": item_pair, "domain": item_domain, "taxonomy_code": item_code,
+                    "label": tdef.get("label", item_code), "dimension": tdef.get("dimension", "未映射"),
+                    "total": 0, "caught": 0, "missed": 0, "critical_major_missed": 0,
+                }
+                hotspots[hkey] = bucket
+            bucket["total"] += 1
+            if suite_hit_bad:
+                bucket["caught"] += 1
+            else:
+                bucket["missed"] += 1
+                if is_cm:
+                    bucket["critical_major_missed"] += 1
+
+        fn_hotspots = []
+        for row in hotspots.values():
+            if row["missed"] > 0:
+                row["fn_rate"] = round(row["missed"] / row["total"], 4) if row["total"] else 0.0
+                fn_hotspots.append(row)
+        fn_hotspots.sort(key=lambda r: (-r["missed"], -r["critical_major_missed"], r["pair"], r["taxonomy_code"], r["domain"]))
+
+        rules_evaluated = [
+            {
+                "rule_id": rule["id"], "taxonomy_code": rule.get("taxonomy_code", ""),
+                "label": rule.get("label", ""), "scope": rule.get("scope") or {},
+                "status": rule.get("status", "draft"), "detector_mode": det["mode"],
+                **per_rule_evals[rule["id"]].summary(),
+            }
+            for rule, det, _ in active_rules
+        ]
+        hits = caught_bad + fp_good
+        return {
+            "filters": {"only_active": bool(only_active), "only_reviewed": bool(only_reviewed), "pair": pair_l, "domain": domain_l},
+            "summary": {
+                "detectors_count": len(active_rules),
+                "evaluated_bad": eval_bad,
+                "caught_errors": caught_bad,
+                "missed_errors": eval_bad - caught_bad,
+                "recall_hint": round(caught_bad / eval_bad, 4) if eval_bad else None,
+                "weighted_recall_hint": round(weighted_caught / weighted_bad, 4) if weighted_bad else None,
+                "critical_major_evaluated": cm_eval,
+                "critical_major_caught": cm_caught,
+                "critical_major_recall": round(cm_caught / cm_eval, 4) if cm_eval else None,
+                "evaluated_good": eval_good,
+                "false_positives": fp_good,
+                "precision_hint": round(caught_bad / hits, 4) if hits else None,
+                "global_fp_rate": round(fp_good / eval_good, 4) if eval_good else None,
+            },
+            "rules_evaluated": rules_evaluated,
+            "fn_hotspots": fn_hotspots[:20],
+            "fn_samples": fn_samples,
+            "fp_samples": fp_samples,
+            "honesty": "全库检查器套件回归仅反映当前库内样本的漏检（FN）与误报（FP）线索，不等于线上真实准确率，也不自动判错或改写译文。",
+        }
+
+    def blindspot_plan(self, *, pair="", taxonomy_code="", domain="", search="github_issues", use_llm=False):
+        """Generate a manual targeted collection plan from FN hotspots (never enables auto-networking)."""
+        allowed_search = ("github_issues", "hn_algolia", "stackexchange", "arxiv_api", "gdelt", "bing_news")
+        if search not in allowed_search:
+            raise ValueError("请选择有效的盲区采集入口（如 github_issues / hn_algolia / stackexchange / arxiv_api）。")
+        pair = str(pair or "").strip()
+        code = str(taxonomy_code or "").strip()
+        domain = str(domain or "").strip()
+        if not code:
+            bench = self.benchmark_detectors(pair=pair, domain=domain)
+            top = bench["fn_hotspots"][0] if bench["fn_hotspots"] else None
+            if top:
+                pair = pair or (top["pair"] if top["pair"] != "unknown>unknown" else "")
+                code = top["taxonomy_code"]
+                domain = domain or top["domain"]
+            else:
+                code = "accuracy.mistranslation"
+        tax_def = next((t for t in TAXONOMY if t["code"] == code), None)
+        label = tax_def["label"] if tax_def else code
+        kw_map = {
+            "accuracy.mistranslation": ["mistranslation wrong translation", "翻译错误 误译"],
+            "accuracy.omission": ["translation omission missing text", "翻译 漏译 遗漏"],
+            "accuracy.addition": ["translation hallucination extra text", "翻译 增译 幻觉"],
+            "accuracy.negation": ["translation negation logic inverted", "翻译 否定 逻辑颠倒"],
+            "accuracy.numbers": ["translation number unit mismatch", "翻译 数字 单位错误"],
+            "accuracy.instruction_leakage": ["LLM translation prompt leakage chatter", "大模型翻译 指令泄漏 对话腔"],
+            "accuracy.refusal": ["LLM translation refusal safety block", "大模型翻译 拒答 误拦截"],
+            "accuracy.repetition_loop": ["LLM translation repetition loop", "大模型翻译 复读 循环"],
+            "terminology.wrong_term": ["i18n terminology inconsistent translation", "本地化 术语 译名不一致"],
+            "formatting.placeholder": ["i18n placeholder broken translation", "本地化 占位符 变量损坏"],
+        }
+        base_keywords = list(kw_map.get(code, [f'translation error "{code.split(".")[-1]}"', f"翻译错误 {label}"]))
+        if domain and domain not in ("general", "待判断", "unknown"):
+            base_keywords = [f"{kw} {domain}" for kw in base_keywords]
+        lang_pairs = []
+        if pair and pair != "unknown>unknown":
+            try:
+                lang_pairs = Plan.pairs([pair])
+            except ValueError:
+                lang_pairs = []
+        name_parts = ["盲区反驱", code]
+        if lang_pairs:
+            name_parts.append(lang_pairs[0])
+        if domain:
+            name_parts.append(domain)
+        name = " · ".join(name_parts)[:120]
+        existing = next((p for p in self.store.all("plan") if p["name"] == name and p["search"] == search and p["use_llm"] == use_llm and not p["enabled"]), None)
+        if existing:
+            return existing
+        return self.store.save_plan(Plan(
+            name=name, enabled=False, language_pairs=lang_pairs,
+            keywords=base_keywords[:12], search=search, use_llm=use_llm,
+            max_pages=15, max_cases=40, max_llm_calls=5 if use_llm else 0,
+        ))
+
+    def generate_challenge_seeds(self, *, pair="", taxonomy_code="", limit=30) -> dict:
+        """Pure-local deterministic adversarial perturbation seed generator from library items."""
+        limit = max(1, min(int(limit or 30), 200))
+        pair_l = str(pair or "").strip().lower()
+        code_f = str(taxonomy_code or "").strip()
+        with self.store.connect() as conn:
+            conn.execute("BEGIN")
+            # Prefer reviewed items; fall back to all non-deprecated items with valid source_text.
+            items = list(self._evaluation_items(conn, pair_l, None, code_f, only_reviewed=True, ordered=True))
+            if not items:
+                items = list(self._evaluation_items(conn, pair_l, None, code_f, only_reviewed=False, ordered=True))
+
+        seeds = []
+        seen_keys = set()
+
+        def emit(base, mutation_type, mutated_source, expected_trap):
+            if len(seeds) >= limit:
+                return
+            key = (mutation_type, normalized(mutated_source))
+            if key in seen_keys or normalized(mutated_source) == normalized(base.get("source_text") or ""):
+                return
+            seen_keys.add(key)
+            seeds.append({
+                "seed_id": "seed-" + digest([base["id"], mutation_type, mutated_source])[:12],
+                "entry_type": "reconstructed",
+                "synthetic": True,
+                "mutation_type": mutation_type,
+                "base_item_id": base["id"],
+                "pair": base.get("pair") or "unknown>unknown",
+                "domain": base.get("domain") or "",
+                "taxonomy_code": base.get("taxonomy_code") or "",
+                "source_text": mutated_source,
+                "base_source_text": base.get("source_text") or "",
+                "reference_hint": base.get("corrected_text") or "",
+                "expected_trap": expected_trap,
+            })
+
+        num_re = re.compile(r"\b(\d+(?:\.\d+)?)(%?)\b")
+        neg_en_re = re.compile(r"\b(do not|don't|cannot|can't|never|not)\b", re.I)
+        neg_zh_re = re.compile(r"(不得|禁止|不要|不能|未|不)")
+        ph_re = re.compile(r"(\{\{[^{}\s]+\}\}|\{[^{}\s]+\}|%[sd])")
+
+        for item in items:
+            if len(seeds) >= limit:
+                break
+            src = str(item.get("source_text") or "").strip()
+            if len(src) < 4:
+                continue
+            # 1. Numeric magnitude / unit perturbation
+            m_num = num_re.search(src)
+            if m_num:
+                raw_n, pct = m_num.group(1), m_num.group(2)
+                val = float(raw_n)
+                shifted = str(int(val * 10)) if "." not in raw_n and val != 0 else f"{val * 10:.1f}"
+                mutated = src[:m_num.start()] + shifted + pct + src[m_num.end():]
+                emit(item, "number_magnitude", mutated, "检验数字量级缩放（10x）与百分比是否精确保留")
+            # 2. Negation polarity flip
+            if neg_en_re.search(src):
+                mutated = normalized(neg_en_re.sub("", src, count=1))
+                emit(item, "negation_flip", mutated, "移除英文否定词，检验极性逻辑是否同步翻转")
+            elif neg_zh_re.search(src):
+                mutated = neg_zh_re.sub("", src, count=1)
+                emit(item, "negation_flip", mutated, "移除中文否定词，检验极性逻辑是否同步翻转")
+            else:
+                has_cjk = bool(re.search(r"[\u4e00-\u9fff]", src))
+                mutated = f"严禁在未授权情况下：{src}" if has_cjk else f"Do not proceed unless verified: {src}"
+                emit(item, "negation_flip", mutated, "注入否定前提条件，检验译文是否遗漏否定约束")
+            # 3. Placeholder boundary injection
+            if ph_re.search(src):
+                mutated = src + " ({{retry_count}})"
+                emit(item, "placeholder_boundary", mutated, "叠加双花括号占位符，检验变量名与括号完整性")
+            else:
+                mutated = f"[{{item_id}}] {src}"
+                emit(item, "placeholder_boundary", mutated, "注入结构化占位符，检验是否被误译或丢弃")
+            # 4. Long conditional modifier clause
+            has_cjk = bool(re.search(r"[\u4e00-\u9fff]", src))
+            mutated = f"{src}（仅在生产环境启用且未另行约定豁免条款时生效）" if has_cjk else f"{src}, except where explicitly disabled under prior written agreement."
+            emit(item, "clause_modifier", mutated, "追加长限定从句，检验译文是否发生从句遗漏或范围漂移")
+
+        jsonl_lines = "\n".join(json.dumps(row, ensure_ascii=False) for row in seeds) + ("\n" if seeds else "")
+        return {
+            "count": len(seeds),
+            "items": seeds,
+            "jsonl": jsonl_lines,
+            "honesty": "对抗测试种子为基于库内高频错译模式生成的纯本地合成探针（synthetic=true / reconstructed），仅用于主动探测检查器与模型盲区，不代表真实线上案例。",
+        }
 
     def coverage_plan(self, pair, use_llm=False):
         # Validate without guessing what a multilingual reference row means.

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 from collections import Counter, defaultdict
 
+from .rules_engine import DETECTOR_MODES
 from .schema import ORIGINS, normalized
 from .taxonomy import MITIGATION_LAYERS, TAXONOMY, recommended_layers
 
@@ -216,5 +217,6 @@ def _matrix(conn, filters):
         "rule_gaps": gap_hotspots[:15],
         "layer_distribution": layer_distribution,
         "mitigation_layers": MITIGATION_LAYERS,
+        "detector_modes": DETECTOR_MODES,
         "honesty": "统计仅反映当前已收录/已复核样本数量，不代表任何模型的真实错误率或全网总体分布。",
     }

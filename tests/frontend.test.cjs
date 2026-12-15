@@ -1343,3 +1343,46 @@ test("a late production preview cannot overwrite a newer preview or be committed
   await app.click({action:"production-commit"});
   assert.equal(JSON.parse(app.requests.find(r => r.url.endsWith("/commit")).options.body).preview.text,"新预览");
 });
+
+test("v1.3 plan providers, suggested attribution adoption, MQM fields and DPO export", async () => {
+  const c = {
+    ...candidate("c-sug"),
+    suggested_origin:"ai", suggested_tool_name:"ChatGPT", suggested_model_name:"GPT-4o",
+    severity:"critical", error_spans:["坏译片段"], prev_context:"上文", next_context:"下文",
+    evidence:[{article_id:"a1",url:"https://example.com/1",title:"T",published_date:"2026-12-01",date_basis:"page",collected_at:"",content_hash:"0123456789abcdef",evidence_quote:"eq"}],
+    warnings:["LLM 提取的翻译归属需人工复核确认，已设为未知（线索已保留为只读建议）。"],
+  };
+  const app = start(url => {
+    if (url.startsWith("/api/cases?")) return response({items:[c],total:1,page:1,page_size:40});
+    if (url === "/api/cases/c-sug") return response({case:c,history:[]});
+    if (url.startsWith("/api/export/dpo")) return response({}, 200);
+  });
+  await tick();
+  await app.click({action:"new-plan"});
+  const planHtml = app.nodes.get("#editor-body").innerHTML;
+  for (const p of ["github_issues","hn_algolia","stackexchange","arxiv_api"]) {
+    assert.match(planHtml, new RegExp(`value="${p}"`));
+  }
+  await app.click({close:"editor"});
+  await app.click({view:"cases"});
+  assert.match(app.nodes.get("#content").innerHTML,/data-export="dpo"/);
+  await app.click({export:"dpo"});
+  assert.ok(app.requests.some(r => r.url.startsWith("/api/export/dpo?")));
+  await app.click({case:"c-sug"});
+  const html = app.nodes.get("#editor-body").innerHTML;
+  assert.match(html,/模型识别的只读归属建议/);
+  assert.match(html,/data-action="adopt-suggestion"/);
+  assert.match(html,/name="severity"/);
+  assert.match(html,/name="error_spans"/);
+  const fields = {translation_origin:{value:"unknown"},tool_name:{value:""},model_name:{value:""}};
+  const cf = form("case-form",{translation_origin:"unknown",tool_name:"",model_name:"",source_lang:"en",target_lang:"zh",status:"pending"},{id:"c-sug",version:"1"});
+  cf.querySelector = sel => {
+    const m = sel.match(/\[name="([^"]+)"\]/);
+    return m ? fields[m[1]] : null;
+  };
+  app.nodes.set("#case-form",cf);
+  await app.click({action:"adopt-suggestion"});
+  assert.equal(fields.translation_origin.value,"ai");
+  assert.equal(fields.tool_name.value,"ChatGPT");
+  assert.equal(fields.model_name.value,"GPT-4o");
+});

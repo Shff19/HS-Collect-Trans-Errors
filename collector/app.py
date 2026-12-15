@@ -18,14 +18,18 @@ from pydantic import Field
 
 from . import VERSION
 from .analytics import build_analytics_matrix
-from .datasets import csv_export, research_jsonl, safe_csv_cell, training_assignments, training_zip
+from .datasets import csv_export, dpo_jsonl, research_jsonl, safe_csv_cell, training_assignments, training_zip
 from .exports_rules import build_eval_pairs_jsonl, build_prompt_pack, build_rule_spec_package
 from .extract import grounded_case, probe_model_settings
 from .guard import LocalGuard
 from .jobs import Runner
 from .knowledge import Knowledge
 from .production import PRODUCTION_APPROVALS, checklist_package, production_record, strip_preview
-from .schema import CONTENT_TYPES, ERROR_TYPES, ORIGINS, STATUSES, CaseData, Contract, ModelSettings, Plan, Review
+from .rules_engine import DETECTOR_MODES
+from .schema import (
+    CONTENT_TYPES, ERROR_TYPES, ORIGINS, SEARCH_PROVIDERS, SEVERITIES, STATUSES,
+    CaseData, Contract, ModelSettings, Plan, Review,
+)
 from .secrets import protect, public_settings
 from .store import Conflict, Missing, Store, encode, public_run
 
@@ -101,8 +105,34 @@ class ObservedErrorRequest(Contract):
     explanation: str = Field(default="", max_length=6000)
     prevention: str = Field(default="", max_length=6000)
     context: str = Field(default="", max_length=4000)
+    prev_context: str = Field(default="", max_length=2000)
+    next_context: str = Field(default="", max_length=2000)
+    error_spans: list[str] = Field(default_factory=list, max_length=20)
+    severity: str = Field(default="unknown", max_length=40)
     severity_original: str = Field(default="未知", max_length=40)
     source_title: str = Field(default="", max_length=300)
+
+
+class BenchmarkRequest(Contract):
+    only_active: bool = False
+    only_reviewed: bool = False
+    pair: str = Field(default="", max_length=40)
+    domain: str = Field(default="", max_length=100)
+
+
+class BlindspotPlanRequest(Contract):
+    pair: str = Field(default="", max_length=40)
+    taxonomy_code: str = Field(default="", max_length=100)
+    domain: str = Field(default="", max_length=100)
+    search: str = Field(default="github_issues", max_length=40)
+    use_llm: bool = False
+
+
+class ChallengeSeedsRequest(Contract):
+    pair: str = Field(default="", max_length=40)
+    taxonomy_code: str = Field(default="", max_length=100)
+    limit: int = Field(default=30, ge=1, le=200)
+    format: str = Field(default="json", max_length=16)
 
 
 class RuleSpecUpdate(Contract):
@@ -173,7 +203,9 @@ def _status_routes(app, store, token):
     @app.get("/api/bootstrap")
     def bootstrap():
         return {"token": token, "version": VERSION, "content_types": CONTENT_TYPES, "error_types": ERROR_TYPES,
-                "origins": ORIGINS, "statuses": STATUSES, "production_approvals": PRODUCTION_APPROVALS,
+                "origins": ORIGINS, "statuses": STATUSES, "severities": SEVERITIES,
+                "search_providers": list(SEARCH_PROVIDERS), "detector_modes": DETECTOR_MODES,
+                "production_approvals": PRODUCTION_APPROVALS,
                 "default_plan": Plan().model_dump(mode="json"),
                 "settings": public_settings(store.setting())}
 
@@ -472,6 +504,28 @@ def _knowledge_routes(app, store, knowledge):
     def knowledge_source_plan(body: SourcePlan):
         return knowledge.source_plan(**body.model_dump())
 
+    @app.post("/api/knowledge/benchmark")
+    def knowledge_benchmark(body: BenchmarkRequest):
+        return knowledge.benchmark_detectors(**body.model_dump())
+
+    @app.post("/api/knowledge/blindspot-plan")
+    def knowledge_blindspot_plan(body: BlindspotPlanRequest):
+        return knowledge.blindspot_plan(**body.model_dump())
+
+    @app.post("/api/knowledge/challenge-seeds")
+    def knowledge_challenge_seeds(body: ChallengeSeedsRequest):
+        fmt = (body.format or "json").strip().lower()
+        if fmt not in ("json", "jsonl"):
+            raise ValueError("对抗种子输出格式仅支持 json 或 jsonl。")
+        payload = knowledge.generate_challenge_seeds(pair=body.pair, taxonomy_code=body.taxonomy_code, limit=body.limit)
+        if fmt == "jsonl":
+            return Response(
+                payload["jsonl"].encode("utf-8"),
+                media_type="application/x-ndjson",
+                headers={"Content-Disposition": 'attachment; filename="translation-challenge-seeds.jsonl"'},
+            )
+        return payload
+
     @app.post("/api/knowledge/import/preview")
     def preview_import(body: KnowledgeUpload):
         try:
@@ -539,19 +593,24 @@ def _export_routes(app, store, knowledge):
 
     @app.get("/api/export/{kind}")
     def export(kind: str, request: Request):
-        if kind not in ("jsonl", "csv", "training"):
+        if kind not in ("jsonl", "csv", "training", "dpo"):
             raise Missing("导出类型不存在。")
         filters = query_params(request, CASE_FILTERS, {"case_ids": CASE_IDS_LIMIT})
         with store.connect() as conn:
             conn.execute("BEGIN")
             selected = store.query_cases(filters, all_rows=True, conn=conn)["items"]
-            if kind == "training":
+            if kind in ("training", "dpo"):
                 universe = store.training_links(conn) if any(filters.values()) else selected
-                assignments = training_assignments(selected, universe)
+                if kind == "training":
+                    assignments = training_assignments(selected, universe)
+                else:
+                    dpo_data = dpo_jsonl(selected, universe)
         if kind == "jsonl":
             data, name, media = research_jsonl(selected), "translation-errors.jsonl", "application/x-ndjson"
         elif kind == "csv":
             data, name, media = csv_export(selected), "translation-errors.csv", "text/csv"
+        elif kind == "dpo":
+            data, name, media = dpo_data, "translation-errors-dpo.jsonl", "application/x-ndjson"
         else:
             data, name, media = training_zip(len(selected), assignments), "translation-errors-training.zip", "application/zip"
         return Response(data, media_type=media, headers={"Content-Disposition": f'attachment; filename="{name}"'})
