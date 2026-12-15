@@ -1,5 +1,17 @@
 # Translation Errors · 修改历史
 
+## 1.4.0 · 2026-12-15 · 语义层质检轨、主动多模型分歧探针与受控 PDF/OCR 提取
+
+- **语义层质检轨与双轨对照（`collector/semantic_qa.py`、`collector/app.py`）**：
+  - 新增 GEMBA-MQM 风格 LLM 裁判（`evaluate_gemba_mqm`），复用已配置的 OpenAI 兼容模型单次请求（不自动重试、不泄露密钥），输出精确错误片段 `error_spans`、严重度、本地分类与诊断理由；新增可选的本机/HTTPS 神经 QE 桥接（`evaluate_neural_qe`，支持对接用户自托管的 xCOMET / MetricX-25 服务并严格校验 HTTPS 或回环地址）。
+  - 新增 `dual_track_evaluate` 与 `POST /api/knowledge/semantic-eval`，量化语义轨相对确定性规则的新增检出（`semantic_only_catches`），结果仅作诊断提示，不自动改写译文。
+- **对抗种子主动测错与多模型分歧挖矿（`collector/active_probe.py`、`collector/app.py`）**：
+  - 新增纯标准库确定性多模型分歧度评分（`compute_disagreement`：字符 3-gram Jaccard 距离 + 数值/占位符/否定极性/长度比结构分歧）与手动有界探针执行器（`run_active_probe`、`POST /api/knowledge/active-probe`），支持 1–4 个模型对比探测，可选叠加 GEMBA-MQM 裁判，仅在显式勾选 `save_observed=true` 时以待复核 `observed`（`pending`）写入知识库。
+- **受控非纯文本来源补盲：PDF 论文与错译截图 OCR（`collector/media_extract.py`、`collector/network.py`、`collector/extract.py`、`collector/app.py`）**：
+  - 新增受控 PDF 文本与表格提取（`extract_pdf_text`：校验 `%PDF-` 文件头与 12 MiB / 25 页上限，优先提取 Markdown 表格以衔接现有表格案例解析器，并内置防解压炸弹的纯标准库 FlateDecode 兜底解析）；采集管线 `Fetcher` 与 `article_document` 同步支持受控公开 `application/pdf`。
+  - 新增截图 OCR 提取（`extract_image_ocr`：校验 PNG/JPEG/WebP/BMP 魔数与 8 MiB 上限，支持本机离线 Tesseract / Windows WinRT OCR 与单次多模态视觉模型回退），新增 `POST /api/media/extract-pdf` 与 `POST /api/media/ocr` 本地预览入口。
+- **工作台前端同步更新（`web/knowledge.js`、`web/app.js`）**：系统分析页新增「语义层质检」「主动对抗探针」「PDF / 截图 OCR 提取」三大交互面板与结果展示。
+
 ## 1.3.0 · 2026-12-15 · 高密度直采来源、MQM/ESA 结构化与全库 FN/FP 回归闭环
 
 - **高密度公开直采来源与候选预筛（`collector/schema.py`、`collector/extract.py`、`collector/jobs.py`）**：

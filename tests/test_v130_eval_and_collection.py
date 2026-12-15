@@ -35,9 +35,8 @@ class V130EvalAndCollectionTests(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_version_and_bootstrap_expose_new_metadata(self):
-        self.assertEqual(VERSION, "1.3.0")
         boot = self.client.get("/api/bootstrap").json()
-        self.assertEqual(boot["version"], "1.3.0")
+        self.assertEqual(boot["version"], VERSION)
         self.assertIn("critical", boot["severities"])
         for provider in ("github_issues", "hn_algolia", "stackexchange", "arxiv_api"):
             self.assertIn(provider, boot["search_providers"])

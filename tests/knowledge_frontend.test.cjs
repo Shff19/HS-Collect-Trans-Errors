@@ -599,3 +599,59 @@ test("v1.3 new detectors, benchmark FN hotspots, blindspot plan, challenge seeds
   await app.knowledge.handleSubmit(tsvForm,app.ctx);
   assert.ok(app.calls.some(c => c.url === "/api/knowledge/import/preview" && c.body.filename === "mqm.tsv"));
 });
+
+test("v1.4 semantic QA eval, active probe and PDF/OCR extraction workbench flows", async () => {
+  const app = start((url, method) => {
+    if (url === "/api/knowledge/semantic-eval" && method === "POST") {
+      return {
+        mode:"gemba_mqm", evaluated:2, flagged:1,
+        dual_track:{evaluated:2, deterministic_caught:0, semantic_caught:1, semantic_only_catches:1},
+        results:[{id:"1", pair:"en>zh", taxonomy_code:"accuracy.negation", source_text:"Do not stop", translated_text:"停止", severity:"critical", error_spans:["停止"], rationale:"遗漏否定词"}],
+        honesty:"语义裁判提示",
+      };
+    }
+    if (url === "/api/knowledge/active-probe" && method === "POST") {
+      return {
+        probed:1, flagged:1, saved_count:1,
+        results:[{mutation_type:"negation_flip", source_text:"Do not stop", disagreement:{disagreement_score:0.8, signals:["否定极性分歧"]}, outputs:[{model:"m1", translation:"不要停止", deterministic_hits:[]}, {model:"m2", translation:"停止", deterministic_hits:[]}]}],
+        honesty:"主动探针提示",
+      };
+    }
+    if (url === "/api/media/extract-pdf" && method === "POST") {
+      return {extractor:"pymupdf", page_count:3, tables_found:1, candidate_count:2, text:"| 原文 | 错译 |\n| --- | --- |", honesty:"PDF 预览提示"};
+    }
+    if (url === "/api/media/ocr" && method === "POST") {
+      return {extractor:"windows-winrt-ocr", candidate_count:1, text:"原文：Keep dry\n错译：保持湿润", honesty:"OCR 预览提示"};
+    }
+    return {};
+  });
+
+  await app.knowledge.handleClick({dataset:{knowledgeTab:"analytics"}},app.ctx);
+  await app.knowledge.handleClick({dataset:{knowledgeAction:"open-semantic-eval"}},app.ctx);
+  assert.match(app.editors.at(-1).html,/id="knowledge-semantic-eval"/);
+  await app.knowledge.handleSubmit(form("knowledge-semantic-eval",{mode:"gemba_mqm",limit:"5",include_deterministic:"on"}),app.ctx);
+  const htmlSem = await app.knowledge.renderView(app.ctx.api);
+  assert.match(htmlSem,/语义独有检出 \+1/);
+
+  await app.knowledge.handleClick({dataset:{knowledgeAction:"open-active-probe"}},app.ctx);
+  assert.match(app.editors.at(-1).html,/id="knowledge-active-probe"/);
+  await app.knowledge.handleSubmit(form("knowledge-active-probe",{models:"m1, m2",limit:"3",disagreement_threshold:"0.45",save_observed:"on"}),app.ctx);
+  const probeCall = app.calls.find(c => c.url === "/api/knowledge/active-probe");
+  assert.deepEqual(JSON.parse(JSON.stringify(probeCall.body.targets)),[{model:"m1"},{model:"m2"}]);
+  const htmlProbe = await app.knowledge.renderView(app.ctx.api);
+  assert.match(htmlProbe,/否定极性分歧/);
+
+  await app.knowledge.handleClick({dataset:{knowledgeAction:"open-media-extract"}},app.ctx);
+  assert.match(app.editors.at(-1).html,/id="knowledge-media-extract"/);
+  const pdfBox = {};
+  const pdfForm = form("knowledge-media-extract",{ocr_mode:"auto"});
+  pdfForm.querySelector = sel => sel === "#media-extract-result" ? pdfBox : {files:[{name:"paper.pdf",size:100,base64:"JVBERi0xLjQ="}]};
+  await app.knowledge.handleSubmit(pdfForm,app.ctx);
+  assert.match(pdfBox.innerHTML,/pymupdf/);
+
+  const imgBox = {};
+  const imgForm = form("knowledge-media-extract",{ocr_mode:"local_ocr"});
+  imgForm.querySelector = sel => sel === "#media-extract-result" ? imgBox : {files:[{name:"shot.png",size:50,base64:"iVBORw0KGgo="}]};
+  await app.knowledge.handleSubmit(imgForm,app.ctx);
+  assert.match(imgBox.innerHTML,/windows-winrt-ocr/);
+});

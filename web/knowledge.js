@@ -12,7 +12,7 @@ const TEKnowledge = (() => {
     refusal_pattern:"过度拒答 / 安全拦截检测", repetition_loop:"复读 / 退化循环检测",
     length_ratio_anomaly:"长度异常膨胀 / 截断检测", terminology_violation:"术语必需词 / 禁用词检查",
   };
-  const state = {tab:"items", filters:{}, page:1, ruleFilters:{}, rulePage:1, analyticsFilters:{}, taxonomyQuery:"", dashboard:null, preview:null, benchmark:null, challengeSeeds:null, filtersDirty:false, exporting:false};
+  const state = {tab:"items", filters:{}, page:1, ruleFilters:{}, rulePage:1, analyticsFilters:{}, taxonomyQuery:"", dashboard:null, preview:null, benchmark:null, challengeSeeds:null, semanticEval:null, activeProbe:null, filtersDirty:false, exporting:false};
   const snapshots = {dashboard:null, rules:null};
   let cacheEpoch = 0, viewSerial = 0, detailSerial = 0, detailController = null;
   const {escape, safeUrl} = typeof TECommon !== "undefined" ? TECommon : require("./common.js");
@@ -214,6 +214,17 @@ const TEKnowledge = (() => {
     const items = data.items || [];
     return `<section class="panel section-gap" id="knowledge-challenge-seeds"><div class="panel-head"><h3>本地对抗测试种子（共 ${escape(data.count ?? items.length)} 条）</h3></div><div class="panel-body"><p class="form-note">${escape(data.honesty || "")}</p>${items.length ? `<div class="table-wrap"><table><thead><tr><th>变异类型</th><th>语言对 / 分类</th><th>变异测试原文</th><th>检验目标</th></tr></thead><tbody>${items.slice(0,15).map(row => `<tr><td><span class="badge">${escape(row.mutation_type)}</span></td><td>${escape(row.pair)}<div class="cell-meta">${escape(row.taxonomy_code || "—")}</div></td><td>${escape(short(row.source_text,120))}</td><td>${escape(row.expected_trap)}</td></tr>`).join("")}</tbody></table></div>` : '<p class="muted">当前库内暂无可用于变异的样本。</p>'}</div></section>`;
   }
+  function semanticEvalResultHtml(rep) {
+    if (!rep) return "";
+    const dual = rep.dual_track || {};
+    const rows = rep.results || [];
+    return `<section class="panel section-gap" id="knowledge-semantic-result"><div class="panel-head"><h3>语义层质检结果（${escape(rep.mode === "neural_qe" ? "神经 QE 桥接" : "GEMBA-MQM 裁判")}）</h3><span class="muted">评估 ${escape(rep.evaluated ?? 0)} 条 · 检出 ${escape(rep.flagged ?? 0)} 条${dual.evaluated ? ` · 语义独有检出 +${escape(dual.semantic_only_catches ?? 0)}` : ""}</span></div><div class="panel-body"><p class="form-note">${escape(rep.honesty || "")}</p>${rows.length ? `<div class="table-wrap"><table><thead><tr><th>语言对 / 分类</th><th>原文 → 译文</th><th>严重度 / 片段</th><th>诊断理由</th></tr></thead><tbody>${rows.slice(0,20).map(r => `<tr><td>${escape(r.pair || "—")}<div class="cell-meta">${escape(r.taxonomy_code || "—")}</div></td><td>${escape(short(r.source_text,80))}<div class="cell-meta">${escape(short(r.translated_text,80))}</div></td><td>${escape(r.severity || "none")}<div class="cell-meta">${escape((r.error_spans || []).join(" | ") || "—")}</div></td><td>${escape(r.rationale || "—")}</td></tr>`).join("")}</tbody></table></div>` : '<p class="muted">本次无评估结果。</p>'}</div></section>`;
+  }
+  function activeProbeResultHtml(rep) {
+    if (!rep) return "";
+    const rows = rep.results || [];
+    return `<section class="panel section-gap" id="knowledge-probe-result"><div class="panel-head"><h3>主动对抗探针结果（多模型分歧筛查）</h3><span class="muted">探测 ${escape(rep.probed ?? 0)} 条 · 标疑 ${escape(rep.flagged ?? 0)} 条 · 新入库 ${escape(rep.saved_count ?? 0)} 条</span></div><div class="panel-body"><p class="form-note">${escape(rep.honesty || "")}</p>${rows.length ? `<div class="table-wrap"><table><thead><tr><th>变异 / 种子原文</th><th>分歧度与信号</th><th>各模型输出与命中</th></tr></thead><tbody>${rows.map(r => `<tr><td><span class="badge">${escape(r.mutation_type)}</span><p>${escape(short(r.source_text,100))}</p></td><td><b>${escape(((r.disagreement?.disagreement_score ?? 0) * 100).toFixed(1))}%</b><div class="cell-meta">${escape((r.disagreement?.signals || []).join("；") || "无显著分歧")}</div></td><td>${(r.outputs || []).map(o => `<p><b>${escape(o.model)}</b>：${escape(short(o.translation,80))}${(o.deterministic_hits || []).length ? ` [${escape(o.deterministic_hits.join(","))}]` : ""}</p>`).join("")}</td></tr>`).join("")}</tbody></table></div>` : '<p class="muted">暂无探针输出。</p>'}</div></section>`;
+  }
   function analyticsHtml(matrix) {
     const m = matrix || {};
     const s = m.summary || {};
@@ -223,7 +234,7 @@ const TEKnowledge = (() => {
     const layers = m.layer_distribution || [];
     const dims = m.dimension_breakdown || [];
     const pairs = Object.fromEntries((state.dashboard?.coverage || []).map(row => [row.pair,row.pair]));
-    return `<div class="help-box">${escape(m.honesty || "统计仅反映当前已收录/已复核样本数量，不代表任何模型的真实错误率。")}</div><form id="knowledge-analytics-filters" class="knowledge-filter-grid"><label>统计范围<select name="scope">${options({all:"全部样本",reviewed:"仅已复核"},af.scope || "all",null)}</select></label><label>语言对<select name="pair">${options(pairs,af.pair)}</select></label>${input("domain","领域关键词",af.domain)}<label>归属（案例/实测）<select name="origin">${options({ai:"AI / LLM",mt:"MT",human:"人工翻译",mixed:"人机混合",unknown:"未知"},af.origin)}</select></label><button type="submit" class="primary">刷新分析</button><button type="button" data-knowledge-action="reset-analytics">重置</button></form><div class="actions section-gap"><button type="button" class="primary" data-knowledge-action="run-benchmark">运行全库检查器回归评测</button><button type="button" data-knowledge-action="blindspot-plan">按头号盲区生成采集计划</button><button type="button" data-knowledge-action="generate-seeds">生成本地对抗测试种子</button></div><div class="stats section-gap"><div class="stat"><span>参与分析样本</span><strong>${escape(s.items_total ?? 0)}</strong></div><div class="stat"><span>已复核样本</span><strong>${escape(s.items_reviewed ?? 0)}</strong></div><div class="stat"><span>涉及模型数</span><strong>${escape(s.distinct_models ?? 0)}</strong></div><div class="stat"><span>已配置工程规则</span><strong>${escape(s.rules_engineered ?? 0)} / ${escape(s.rules_total ?? 0)}</strong></div><div class="stat"><span>含确定性检测器</span><strong>${escape(s.rules_with_detector ?? 0)}</strong></div></div>${benchmarkHtml(state.benchmark)}${challengeSeedsHtml(state.challengeSeeds)}<section class="panel section-gap"><div class="panel-head"><h3>模型 × 错误维度画像（Top 15）</h3></div><div class="panel-body">${models.length ? `<div class="table-wrap"><table><thead><tr><th>声明模型</th><th>样本 / 已复核</th><th>错误维度分布</th><th>高频子类</th></tr></thead><tbody>${models.map(row => `<tr><td><b>${escape(row.model)}</b></td><td>${escape(row.total)} / ${escape(row.reviewed)}</td><td>${Object.entries(row.by_dimension || {}).map(([d,c]) => `${escape(d)}:${escape(c)}`).join(" · ") || "—"}</td><td>${(row.top_subtypes || []).map(sub => `${escape(sub.label)}(${escape(sub.count)})`).join("、") || "—"}</td></tr>`).join("")}</tbody></table></div>` : '<p class="muted">当前范围暂无带模型声明的记录。录入实测 LLM 错译或导入评测 JSONL 后将在此形成画像。</p>'}</div></section><section class="panel section-gap"><div class="panel-head"><h3>高频规则缺口（高发但未启用或未配置工程方案）</h3></div><div class="panel-body">${gaps.length ? `<div class="table-wrap"><table><thead><tr><th>语言对 / 领域</th><th>分类</th><th>样本 / 已复核</th><th>规则与工程状态</th><th>操作</th></tr></thead><tbody>${gaps.map(row => `<tr><td>${escape(row.pair)}<div class="cell-meta">${escape(row.domain || "通用")}</div></td><td><b>${escape(row.label)}</b><div class="cell-meta">${escape(row.taxonomy_code)}</div></td><td>${escape(row.total)} / ${escape(row.reviewed)}</td><td>${badge(row.rule_status,ruleStatuses)}<div class="cell-meta">${row.has_prompt_guidance ? "已配 Prompt" : "缺 Prompt"} · ${row.has_detector ? "已配检测器" : "无检测器"}</div></td><td>${row.rule_id ? `<button type="button" data-knowledge-rule="${escape(row.rule_id)}">配置规则</button>` : '<span class="muted">请先整理</span>'}</td></tr>`).join("")}</tbody></table></div>` : '<p class="muted">当前范围暂无未覆盖的高频规则缺口。</p>'}</div></section><section class="panel section-gap"><div class="panel-head"><h3>错误维度与推荐干预层级分布</h3></div><div class="panel-body"><p><strong>按维度：</strong>${dims.map(d => `${escape(d.dimension)} ${escape(d.total)}（已复核 ${escape(d.reviewed)}）`).join(" · ") || "暂无"}</p><p><strong>按干预层级：</strong>${layers.map(l => `${escape(l.label)} ${escape(l.count)}`).join(" · ") || "暂无"}</p></div></section>`;
+    return `<div class="help-box">${escape(m.honesty || "统计仅反映当前已收录/已复核样本数量，不代表任何模型的真实错误率。")}</div><form id="knowledge-analytics-filters" class="knowledge-filter-grid"><label>统计范围<select name="scope">${options({all:"全部样本",reviewed:"仅已复核"},af.scope || "all",null)}</select></label><label>语言对<select name="pair">${options(pairs,af.pair)}</select></label>${input("domain","领域关键词",af.domain)}<label>归属（案例/实测）<select name="origin">${options({ai:"AI / LLM",mt:"MT",human:"人工翻译",mixed:"人机混合",unknown:"未知"},af.origin)}</select></label><button type="submit" class="primary">刷新分析</button><button type="button" data-knowledge-action="reset-analytics">重置</button></form><div class="actions section-gap"><button type="button" class="primary" data-knowledge-action="run-benchmark">运行全库检查器回归评测</button><button type="button" data-knowledge-action="blindspot-plan">按头号盲区生成采集计划</button><button type="button" data-knowledge-action="generate-seeds">生成本地对抗测试种子</button><button type="button" data-knowledge-action="open-semantic-eval">语义层质检（GEMBA-MQM / QE）</button><button type="button" data-knowledge-action="open-active-probe">主动对抗探针（多模型分歧）</button><button type="button" data-knowledge-action="open-media-extract">PDF / 截图 OCR 提取</button></div><div class="stats section-gap"><div class="stat"><span>参与分析样本</span><strong>${escape(s.items_total ?? 0)}</strong></div><div class="stat"><span>已复核样本</span><strong>${escape(s.items_reviewed ?? 0)}</strong></div><div class="stat"><span>涉及模型数</span><strong>${escape(s.distinct_models ?? 0)}</strong></div><div class="stat"><span>已配置工程规则</span><strong>${escape(s.rules_engineered ?? 0)} / ${escape(s.rules_total ?? 0)}</strong></div><div class="stat"><span>含确定性检测器</span><strong>${escape(s.rules_with_detector ?? 0)}</strong></div></div>${benchmarkHtml(state.benchmark)}${semanticEvalResultHtml(state.semanticEval)}${activeProbeResultHtml(state.activeProbe)}${challengeSeedsHtml(state.challengeSeeds)}<section class="panel section-gap"><div class="panel-head"><h3>模型 × 错误维度画像（Top 15）</h3></div><div class="panel-body">${models.length ? `<div class="table-wrap"><table><thead><tr><th>声明模型</th><th>样本 / 已复核</th><th>错误维度分布</th><th>高频子类</th></tr></thead><tbody>${models.map(row => `<tr><td><b>${escape(row.model)}</b></td><td>${escape(row.total)} / ${escape(row.reviewed)}</td><td>${Object.entries(row.by_dimension || {}).map(([d,c]) => `${escape(d)}:${escape(c)}`).join(" · ") || "—"}</td><td>${(row.top_subtypes || []).map(sub => `${escape(sub.label)}(${escape(sub.count)})`).join("、") || "—"}</td></tr>`).join("")}</tbody></table></div>` : '<p class="muted">当前范围暂无带模型声明的记录。录入实测 LLM 错译或导入评测 JSONL 后将在此形成画像。</p>'}</div></section><section class="panel section-gap"><div class="panel-head"><h3>高频规则缺口（高发但未启用或未配置工程方案）</h3></div><div class="panel-body">${gaps.length ? `<div class="table-wrap"><table><thead><tr><th>语言对 / 领域</th><th>分类</th><th>样本 / 已复核</th><th>规则与工程状态</th><th>操作</th></tr></thead><tbody>${gaps.map(row => `<tr><td>${escape(row.pair)}<div class="cell-meta">${escape(row.domain || "通用")}</div></td><td><b>${escape(row.label)}</b><div class="cell-meta">${escape(row.taxonomy_code)}</div></td><td>${escape(row.total)} / ${escape(row.reviewed)}</td><td>${badge(row.rule_status,ruleStatuses)}<div class="cell-meta">${row.has_prompt_guidance ? "已配 Prompt" : "缺 Prompt"} · ${row.has_detector ? "已配检测器" : "无检测器"}</div></td><td>${row.rule_id ? `<button type="button" data-knowledge-rule="${escape(row.rule_id)}">配置规则</button>` : '<span class="muted">请先整理</span>'}</td></tr>`).join("")}</tbody></table></div>` : '<p class="muted">当前范围暂无未覆盖的高频规则缺口。</p>'}</div></section><section class="panel section-gap"><div class="panel-head"><h3>错误维度与推荐干预层级分布</h3></div><div class="panel-body"><p><strong>按维度：</strong>${dims.map(d => `${escape(d.dimension)} ${escape(d.total)}（已复核 ${escape(d.reviewed)}）`).join(" · ") || "暂无"}</p><p><strong>按干预层级：</strong>${layers.map(l => `${escape(l.label)} ${escape(l.count)}`).join(" · ") || "暂无"}</p></div></section>`;
   }
   function taxonomyHtml() {
     const needle = state.taxonomyQuery.toLocaleLowerCase();
@@ -426,6 +437,17 @@ const TEKnowledge = (() => {
   function importHtml() {
     return '<form id="knowledge-import"><fieldset class="form-section"><legend>导入研究工作簿、MQM/ESA TSV 或评测 JSONL</legend><label>选择 .xlsx / UTF-8 .csv / UTF-8 .tsv / UTF-8 .jsonl 文件<input name="workbook" type="file" accept=".xlsx,.csv,.tsv,.jsonl" required></label><p class="form-note">支持研究工作簿、通用 MQM/ESA 制表符文件（.tsv）和诊断评测日志（.jsonl）。先预览行数、记录性质和校验结果，再确认写入。原文件不会被修改；导入条目从待复核开始。</p></fieldset><div class="form-footer"><button type="button" data-close="editor">取消</button><button type="submit" class="primary">预览导入</button></div></form>';
   }
+  function semanticEvalFormHtml() {
+    const af = state.analyticsFilters || {};
+    return `<form id="knowledge-semantic-eval"><fieldset class="form-section"><legend>语义层质检（GEMBA-MQM 裁判 / 神经 QE 桥接）</legend><div class="form-grid"><label>评测轨<select name="mode"><option value="gemba_mqm">GEMBA-MQM 风格 LLM 裁判（复用已配提取模型）</option><option value="neural_qe">本机/HTTPS 神经 QE 桥接（xCOMET / MetricX）</option></select></label>${input("limit","单次最多评估条数（1–30）","10",'type="number" min="1" max="30" required')}${input("pair","语言对筛选（可选）",af.pair || "")}${input("qe_url","神经 QE 地址（仅 neural_qe 必填）","",'placeholder="http://127.0.0.1:8090/score"')}${input("qe_threshold","QE 告警阈值（0.05–0.99）","0.7",'type="number" step="0.05" min="0.05" max="0.99"')}</div><label class="check"><input type="checkbox" name="include_deterministic" checked>同步与确定性规则双轨对照（统计语义独有检出）</label><p class="form-note">手动触发，单次请求不自动重试；结果仅作本地诊断与规则演进参考，不自动改写译文。</p></fieldset><div class="form-footer"><button type="button" data-close="editor">取消</button><button type="submit" class="primary">开始语义评测</button></div></form>`;
+  }
+  function activeProbeFormHtml() {
+    const af = state.analyticsFilters || {};
+    return `<form id="knowledge-active-probe"><fieldset class="form-section"><legend>主动对抗探针（多模型分歧挖矿）</legend><div class="form-grid">${input("models","待探测模型列表（逗号分隔，1–4 个）","",'required placeholder="例如 gpt-4o-mini, deepseek-chat"')}${input("limit","探测种子数（1–20）","5",'type="number" min="1" max="20" required')}${input("pair","语言对（可选）",af.pair || "")}${input("disagreement_threshold","分歧度阈值（0.05–0.95）","0.45",'type="number" step="0.05" min="0.05" max="0.95"')}</div><label class="check"><input type="checkbox" name="run_semantic_judge">对高分歧结果追加 GEMBA-MQM 语义裁判</label><label class="check"><input type="checkbox" name="save_observed">将高分歧 / 命中结果直接保存为待复核实测记录（observed / pending）</label><p class="form-note">使用当前「提取模型」地址及密钥向各目标模型发送单次翻译探针（不自动重试），严守人工复核门禁。</p></fieldset><div class="form-footer"><button type="button" data-close="editor">取消</button><button type="submit" class="primary">执行主动探针</button></div></form>`;
+  }
+  function mediaExtractFormHtml() {
+    return '<form id="knowledge-media-extract"><fieldset class="form-section"><legend>受控 PDF 论文 / 错译截图 OCR 提取</legend><label>选择 .pdf 或图片（.png / .jpg / .webp / .bmp）<input name="mediafile" type="file" accept=".pdf,.png,.jpg,.jpeg,.webp,.bmp" required></label><label>图片 OCR 引擎<select name="ocr_mode"><option value="auto">自动（优先本机离线 OCR，不可用时回退视觉模型）</option><option value="local_ocr">仅本机离线 OCR（Tesseract / Windows OCR）</option><option value="vision_llm">多模态视觉模型提取（单次不重试）</option></select></label><p class="form-note">PDF 最多读取 25 页 / 12 MiB 并自动转换表格为 Markdown；图片最多 8 MiB。提取结果仅作预览，不自动入库。</p></fieldset><div id="media-extract-result"></div><div class="form-footer"><button type="button" data-close="editor">关闭</button><button type="submit" class="primary">提取正文与候选</button></div></form>';
+  }
   function summaryHtml(summary) {
     const typeCounts = Object.entries(summary.entry_types || {}).map(([key,count]) => `${types()[key] || key} ${count}`).join("；");
     const pairs = Object.entries(summary.pairs || {}).map(([key,count]) => `${key} ${count}`).join("；");
@@ -505,7 +527,10 @@ const TEKnowledge = (() => {
     if (!action) return false;
     if (action === "reset") { state.filters = {}; state.page = 1; await ctx.refresh(); }
     else if (action === "reset-rules") { state.ruleFilters = {}; state.rulePage = 1; await ctx.refresh(); }
-    else if (action === "reset-analytics") { state.analyticsFilters = {}; state.benchmark = null; state.challengeSeeds = null; await ctx.refresh(); }
+    else if (action === "reset-analytics") { state.analyticsFilters = {}; state.benchmark = null; state.challengeSeeds = null; state.semanticEval = null; state.activeProbe = null; await ctx.refresh(); }
+    else if (action === "open-semantic-eval") { openEditor(ctx,"语义层质检",semanticEvalFormHtml()); }
+    else if (action === "open-active-probe") { openEditor(ctx,"主动对抗探针",activeProbeFormHtml()); }
+    else if (action === "open-media-extract") { openEditor(ctx,"PDF / 截图 OCR 提取",mediaExtractFormHtml()); }
     else if (action === "run-benchmark") {
       button.disabled = true;
       try {
@@ -641,10 +666,47 @@ const TEKnowledge = (() => {
       if (owner === "replaced") return true;
       if (owner === "edited") { ctx.notice?.("所选文件已更改，请重新预览。"); return true; }
       state.preview = preview; closeEditor(ctx); openEditor(ctx,"核对导入预览",previewHtml(preview));
+    } else if (form.id === "knowledge-semantic-eval") {
+      const payload = {
+        mode: String(data.get("mode") || "gemba_mqm"),
+        pair: String(data.get("pair") || "").trim(),
+        limit: Number(data.get("limit") || 10),
+        qe_url: String(data.get("qe_url") || "").trim(),
+        qe_threshold: Number(data.get("qe_threshold") || 0.7),
+        include_deterministic: data.has("include_deterministic"),
+      };
+      state.semanticEval = await ctx.api("/api/knowledge/semantic-eval","POST",payload);
+      await finish(ctx,`语义层质检完成：评估 ${state.semanticEval.evaluated ?? 0} 条，检出 ${state.semanticEval.flagged ?? 0} 条。`,checkEditor);
+    } else if (form.id === "knowledge-active-probe") {
+      const models = String(data.get("models") || "").split(/[\r\n,，]+/).map(s => s.trim()).filter(Boolean).slice(0,4);
+      if (!models.length) throw new Error("请至少填写 1 个待探测模型名称。");
+      const payload = {
+        pair: String(data.get("pair") || "").trim(),
+        limit: Number(data.get("limit") || 5),
+        targets: models.map(model => ({model})),
+        disagreement_threshold: Number(data.get("disagreement_threshold") || 0.45),
+        run_semantic_judge: data.has("run_semantic_judge"),
+        save_observed: data.has("save_observed"),
+      };
+      state.activeProbe = await ctx.api("/api/knowledge/active-probe","POST",payload);
+      await finish(ctx,`主动对抗探针完成：探测 ${state.activeProbe.probed ?? 0} 条，标疑 ${state.activeProbe.flagged ?? 0} 条，新入库 ${state.activeProbe.saved_count ?? 0} 条。`,checkEditor);
+    } else if (form.id === "knowledge-media-extract") {
+      const file = form.querySelector('input[name="mediafile"]').files[0];
+      if (!file || !/\.(pdf|png|jpe?g|webp|bmp)$/i.test(file.name)) throw new Error("请选择 .pdf 或 .png / .jpg / .webp / .bmp 文件。");
+      const isPdf = /\.pdf$/i.test(file.name);
+      const b64 = await readFile(file);
+      const res = isPdf
+        ? await ctx.api("/api/media/extract-pdf","POST",{filename:file.name,content_base64:b64,max_pages:25})
+        : await ctx.api("/api/media/ocr","POST",{filename:file.name,content_base64:b64,mode:String(data.get("ocr_mode") || "auto")});
+      const box = form.querySelector("#media-extract-result");
+      if (box) {
+        box.innerHTML = `<div class="evidence"><strong>提取完成（${escape(res.extractor || "")}）</strong><p>识别到结构化候选 ${escape(res.candidate_count ?? 0)} 条${res.page_count ? ` · 共 ${escape(res.page_count)} 页（表格 ${escape(res.tables_found ?? 0)} 个）` : ""}</p><p class="form-note">${escape(res.honesty || "")}</p><pre class="source-text">${escape(short(res.text || "", 2000))}</pre></div>`;
+      }
+      ctx.notice?.(`媒体提取完成（${res.extractor || ""}）：识别候选 ${res.candidate_count ?? 0} 条。`);
     } else return false;
     return true;
   }
-  function reset() { invalidate(); state.tab = "items"; state.filters = {}; state.page = 1; state.ruleFilters = {}; state.rulePage = 1; state.analyticsFilters = {}; state.taxonomyQuery = ""; state.dashboard = null; state.preview = null; state.benchmark = null; state.challengeSeeds = null; state.filtersDirty = false; }
+  function reset() { invalidate(); state.tab = "items"; state.filters = {}; state.page = 1; state.ruleFilters = {}; state.rulePage = 1; state.analyticsFilters = {}; state.taxonomyQuery = ""; state.dashboard = null; state.preview = null; state.benchmark = null; state.challengeSeeds = null; state.semanticEval = null; state.activeProbe = null; state.filtersDirty = false; }
   return {render,renderView,handleClick,handleSubmit,exportUrl,ruleExportUrl,itemDetail,ruleDetail,reviewPayload,invalidate,cancelDetails,reset,updateFilterDraft,hasFilterDraft:() => state.filtersDirty,clearFilterDraft};
 })();
 if (typeof window !== "undefined") window.TEKnowledge = TEKnowledge;

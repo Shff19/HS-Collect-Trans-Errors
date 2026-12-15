@@ -438,6 +438,12 @@ def article_document(page):
         structured = obj["translation_errors"][:100]
         title, published = str(obj.get("title", ""))[:500], parsed_date(obj.get("published_date"))
         text = "\n".join(str(v) for row in structured if isinstance(row, dict) for v in row.values() if isinstance(v, str))
+    elif "application/pdf" in content_type:
+        from .media_extract import extract_pdf_text
+
+        pdf_doc = extract_pdf_text(page.data)
+        text = pdf_doc["text"]
+        title = (urlsplit(page.url).path.rsplit("/", 1)[-1] or urlsplit(page.url).hostname or "")[:500]
     elif "html" in content_type:
         parser = ArticleParser()
         parser.feed(page.text)
