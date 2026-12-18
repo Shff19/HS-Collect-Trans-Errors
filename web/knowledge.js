@@ -214,16 +214,41 @@ const TEKnowledge = (() => {
     const items = data.items || [];
     return `<section class="panel section-gap" id="knowledge-challenge-seeds"><div class="panel-head"><h3>本地对抗测试种子（共 ${escape(data.count ?? items.length)} 条）</h3></div><div class="panel-body"><p class="form-note">${escape(data.honesty || "")}</p>${items.length ? `<div class="table-wrap"><table><thead><tr><th>变异类型</th><th>语言对 / 分类</th><th>变异测试原文</th><th>检验目标</th></tr></thead><tbody>${items.slice(0,15).map(row => `<tr><td><span class="badge">${escape(row.mutation_type)}</span></td><td>${escape(row.pair)}<div class="cell-meta">${escape(row.taxonomy_code || "—")}</div></td><td>${escape(short(row.source_text,120))}</td><td>${escape(row.expected_trap)}</td></tr>`).join("")}</tbody></table></div>` : '<p class="muted">当前库内暂无可用于变异的样本。</p>'}</div></section>`;
   }
+  function semanticSummary(rep) {
+    const ok = rep.evaluated ?? 0, failed = rep.errors?.length ?? 0;
+    if (!ok) return failed ? `语义层质检全部失败（${failed} 条），无法判断。` : "没有可评估的有效句对。";
+    return `语义层质检：共 ${ok + failed} 条，成功 ${ok} 条，失败 ${failed} 条，检出 ${rep.flagged ?? 0} 条。`;
+  }
+  function probeSummary(rep) {
+    const valid = (rep.results || []).filter(row => row.outputs?.length).length;
+    const failed = rep.errors?.length ?? 0;
+    if (!valid) return failed ? `主动探针全部失败（调用失败 ${failed} 次），无法判断。` : "没有有效的探针输出。";
+    return `主动探针：种子 ${rep.probed} 条，有效 ${valid} 条，调用失败 ${failed} 次，标疑 ${rep.flagged ?? 0} 条，新入库 ${rep.saved_count ?? 0} 条。`;
+  }
+  function evaluationErrors(rep) {
+    if (!rep.errors?.length) return "";
+    const entries = rep.errors.map(err => {
+      const label = [err.seed_id || err.id,err.model].filter(Boolean).join(" · ");
+      return `<li>${escape(label)}：${escape(err.message || "调用失败")}</li>`;
+    });
+    return `<details open><summary>失败详情（${entries.length}）</summary><ul>${entries.join("")}</ul></details>`;
+  }
+  function probeComparison(row) {
+    if (!row.outputs?.length) return "没有有效输出，无法判断";
+    if (row.outputs.length < 2) return "仅一个有效输出，无法比较";
+    const score = ((row.disagreement?.disagreement_score ?? 0) * 100).toFixed(1);
+    return `<b>${escape(score)}%</b><div class="cell-meta">${escape((row.disagreement?.signals || []).join("；") || "无显著分歧")}</div>`;
+  }
   function semanticEvalResultHtml(rep) {
     if (!rep) return "";
     const dual = rep.dual_track || {};
     const rows = rep.results || [];
-    return `<section class="panel section-gap" id="knowledge-semantic-result"><div class="panel-head"><h3>语义层质检结果（${escape(rep.mode === "neural_qe" ? "神经 QE 桥接" : "GEMBA-MQM 裁判")}）</h3><span class="muted">评估 ${escape(rep.evaluated ?? 0)} 条 · 检出 ${escape(rep.flagged ?? 0)} 条${dual.evaluated ? ` · 语义独有检出 +${escape(dual.semantic_only_catches ?? 0)}` : ""}</span></div><div class="panel-body"><p class="form-note">${escape(rep.honesty || "")}</p>${rows.length ? `<div class="table-wrap"><table><thead><tr><th>语言对 / 分类</th><th>原文 → 译文</th><th>严重度 / 片段</th><th>诊断理由</th></tr></thead><tbody>${rows.slice(0,20).map(r => `<tr><td>${escape(r.pair || "—")}<div class="cell-meta">${escape(r.taxonomy_code || "—")}</div></td><td>${escape(short(r.source_text,80))}<div class="cell-meta">${escape(short(r.translated_text,80))}</div></td><td>${escape(r.severity || "none")}<div class="cell-meta">${escape((r.error_spans || []).join(" | ") || "—")}</div></td><td>${escape(r.rationale || "—")}</td></tr>`).join("")}</tbody></table></div>` : '<p class="muted">本次无评估结果。</p>'}</div></section>`;
+    return `<section class="panel section-gap" id="knowledge-semantic-result"><div class="panel-head"><h3>语义层质检结果（${escape(rep.mode === "neural_qe" ? "神经 QE 桥接" : "GEMBA-MQM 裁判")}）</h3><span class="muted">${escape(semanticSummary(rep))}${dual.evaluated ? ` · 语义独有检出 +${escape(dual.semantic_only_catches ?? 0)}` : ""}</span></div><div class="panel-body"><p class="form-note">${escape(rep.honesty || "")}</p>${evaluationErrors(rep)}${rows.length ? `<div class="table-wrap"><table><thead><tr><th>语言对 / 分类</th><th>原文 → 译文</th><th>判定 / 严重度 / 片段</th><th>诊断理由</th></tr></thead><tbody>${rows.map(r => `<tr><td>${escape(r.pair || "—")}<div class="cell-meta">${escape(r.taxonomy_code || "—")}</div></td><td>${escape(r.source_text || "—")}<div class="cell-meta">${escape(r.translated_text || "—")}</div></td><td>${r.flagged ? '<span class="badge pending">检出</span>' : '未检出'} · ${escape(r.severity || "none")}<div class="cell-meta">${escape((r.error_spans || []).join(" | ") || "—")}</div></td><td>${escape(r.rationale || "—")}</td></tr>`).join("")}</tbody></table></div>` : '<p class="muted">本次无评估结果。</p>'}</div></section>`;
   }
   function activeProbeResultHtml(rep) {
     if (!rep) return "";
     const rows = rep.results || [];
-    return `<section class="panel section-gap" id="knowledge-probe-result"><div class="panel-head"><h3>主动对抗探针结果（多模型分歧筛查）</h3><span class="muted">探测 ${escape(rep.probed ?? 0)} 条 · 标疑 ${escape(rep.flagged ?? 0)} 条 · 新入库 ${escape(rep.saved_count ?? 0)} 条</span></div><div class="panel-body"><p class="form-note">${escape(rep.honesty || "")}</p>${rows.length ? `<div class="table-wrap"><table><thead><tr><th>变异 / 种子原文</th><th>分歧度与信号</th><th>各模型输出与命中</th></tr></thead><tbody>${rows.map(r => `<tr><td><span class="badge">${escape(r.mutation_type)}</span><p>${escape(short(r.source_text,100))}</p></td><td><b>${escape(((r.disagreement?.disagreement_score ?? 0) * 100).toFixed(1))}%</b><div class="cell-meta">${escape((r.disagreement?.signals || []).join("；") || "无显著分歧")}</div></td><td>${(r.outputs || []).map(o => `<p><b>${escape(o.model)}</b>：${escape(short(o.translation,80))}${(o.deterministic_hits || []).length ? ` [${escape(o.deterministic_hits.join(","))}]` : ""}</p>`).join("")}</td></tr>`).join("")}</tbody></table></div>` : '<p class="muted">暂无探针输出。</p>'}</div></section>`;
+    return `<section class="panel section-gap" id="knowledge-probe-result"><div class="panel-head"><h3>主动对抗探针结果（多模型分歧筛查）</h3><span class="muted">${escape(probeSummary(rep))}</span></div><div class="panel-body"><p class="form-note">${escape(rep.honesty || "")}</p>${evaluationErrors(rep)}${rows.length ? `<div class="table-wrap"><table><thead><tr><th>变异 / 种子原文</th><th>分歧度与信号</th><th>各模型输出与命中</th></tr></thead><tbody>${rows.map(r => `<tr><td><span class="badge">${escape(r.mutation_type)}</span><p>${escape(short(r.source_text,100))}</p></td><td>${probeComparison(r)}</td><td>${(r.outputs || []).map(o => `<p><b>${escape(o.model)}</b>：${escape(short(o.translation,80))}${(o.deterministic_hits || []).length ? ` [${escape(o.deterministic_hits.join(","))}]` : ""}</p>`).join("")}</td></tr>`).join("")}</tbody></table></div>` : '<p class="muted">暂无探针输出。</p>'}</div></section>`;
   }
   function analyticsHtml(matrix) {
     const m = matrix || {};
@@ -476,7 +501,7 @@ const TEKnowledge = (() => {
     return new Promise((resolve,reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(String(reader.result).split(",")[1] || "");
-      reader.onerror = () => reject(new Error("无法读取所选工作簿。"));
+      reader.onerror = () => reject(new Error("无法读取所选文件。"));
       reader.readAsDataURL(file);
     });
   }
@@ -676,10 +701,11 @@ const TEKnowledge = (() => {
         include_deterministic: data.has("include_deterministic"),
       };
       state.semanticEval = await ctx.api("/api/knowledge/semantic-eval","POST",payload);
-      await finish(ctx,`语义层质检完成：评估 ${state.semanticEval.evaluated ?? 0} 条，检出 ${state.semanticEval.flagged ?? 0} 条。`,checkEditor);
+      await finish(ctx,semanticSummary(state.semanticEval),checkEditor);
     } else if (form.id === "knowledge-active-probe") {
-      const models = String(data.get("models") || "").split(/[\r\n,，]+/).map(s => s.trim()).filter(Boolean).slice(0,4);
+      const models = String(data.get("models") || "").split(/[\r\n,，]+/).map(s => s.trim()).filter(Boolean);
       if (!models.length) throw new Error("请至少填写 1 个待探测模型名称。");
+      if (models.length > 4) throw new Error(`当前填写了 ${models.length} 个模型，每次最多支持 4 个。请删除多余模型后重新执行。`);
       const payload = {
         pair: String(data.get("pair") || "").trim(),
         limit: Number(data.get("limit") || 5),
@@ -689,11 +715,13 @@ const TEKnowledge = (() => {
         save_observed: data.has("save_observed"),
       };
       state.activeProbe = await ctx.api("/api/knowledge/active-probe","POST",payload);
-      await finish(ctx,`主动对抗探针完成：探测 ${state.activeProbe.probed ?? 0} 条，标疑 ${state.activeProbe.flagged ?? 0} 条，新入库 ${state.activeProbe.saved_count ?? 0} 条。`,checkEditor);
+      await finish(ctx,probeSummary(state.activeProbe),checkEditor);
     } else if (form.id === "knowledge-media-extract") {
       const file = form.querySelector('input[name="mediafile"]').files[0];
       if (!file || !/\.(pdf|png|jpe?g|webp|bmp)$/i.test(file.name)) throw new Error("请选择 .pdf 或 .png / .jpg / .webp / .bmp 文件。");
       const isPdf = /\.pdf$/i.test(file.name);
+      const maxMiB = isPdf ? 12 : 8;
+      if (file.size > maxMiB * 1024 * 1024) throw new Error(`${isPdf ? "PDF" : "图片"}文件不能超过 ${maxMiB} MiB。`);
       const b64 = await readFile(file);
       const res = isPdf
         ? await ctx.api("/api/media/extract-pdf","POST",{filename:file.name,content_base64:b64,max_pages:25})

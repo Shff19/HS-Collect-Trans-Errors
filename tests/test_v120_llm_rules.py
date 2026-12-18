@@ -319,6 +319,35 @@ class V120LLMRulesTests(unittest.TestCase):
         second = knowledge.review("knowledge_item", item["id"], repeat["version"], "reviewed", "Bob", "独立复核")
         self.assertEqual(second["status"], "reviewed")
 
+    def test_observation_annotations_are_distinct_and_survive_export(self):
+        first = self._add_observed()["item"]
+        reviewed = self.app.state.knowledge.review("knowledge_item", first["id"], first["version"], "reviewed", "Alice", "核对")
+        changes = [{"error_spans": ["100%"]}, {"prev_context": "Before"}, {"next_context": "After"}, {"severity": "major"}]
+        for index, fields in enumerate(changes, 2):
+            merged = self._add_observed(**fields)["item"]
+            self.assertEqual(len(merged["sources"]), index)
+            self.assertEqual(self._add_observed(**fields)["item"], merged)
+        exported = json.loads(self.client.get("/api/knowledge/export.jsonl").text)
+        self.assertEqual(exported, merged)
+        for key in ("status", "reviews", "error_spans", "prev_context", "next_context", "severity"):
+            self.assertEqual(exported[key], reviewed[key])
+        for variant, fields in zip(exported["sources"][1:], changes):
+            self.assertEqual({key: variant[key] for key in fields}, fields)
+
+    def test_legacy_observation_annotations_belong_only_to_primary(self):
+        fields = {"error_spans": ["100%"], "prev_context": "Before", "next_context": "After", "severity": "major"}
+        self._add_observed(**fields)
+        legacy = self._add_observed(model_reported="second")["item"]
+        for source in legacy["sources"]:
+            for key in fields:
+                source.pop(key, None)
+        self.app.state.store.put("knowledge_item", legacy)
+        self.assertEqual(self._add_observed(**fields)["item"], legacy)
+        self.assertEqual(self._add_observed(model_reported="second")["item"], legacy)
+        updated = self._add_observed(model_reported="second", **fields)["item"]
+        self.assertEqual(len(updated["sources"]), 3)
+        self.assertEqual(updated["sources"][:2], legacy["sources"])
+
     def test_retry_of_legacy_observation_only_uses_metadata_known_for_that_source(self):
         store = self.app.state.store
         primary = self._add_observed()["item"]

@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from .rules_engine import _check_single, _compile_detector, validate_detector
-from .schema import normalized
+from .schema import Plan, normalized
 from .secrets import reveal
 from .semantic_qa import evaluate_gemba_mqm, validate_qe_url
 from .taxonomy import TAXONOMY
@@ -122,9 +122,18 @@ def _same_origin(url_a: str, url_b: str) -> bool:
     return (a.scheme.lower(), (a.hostname or "").lower(), a.port) == (b.scheme.lower(), (b.hostname or "").lower(), b.port)
 
 
+_MAX_PROBE_CHARS = 4000
+
+
+def _validate_probe_length(text: str) -> None:
+    if len(text) > _MAX_PROBE_CHARS:
+        raise ValueError(f"探针原文不能超过 {_MAX_PROBE_CHARS} 字符，请缩短原文后再试。")
+
+
 def translate_once(target_cfg: dict, source_text: str, source_lang: str, target_lang: str) -> str:
     """Single-shot translation call using the configured model protocol."""
     from . import hs_connect
+    _validate_probe_length(source_text)
     model = str(target_cfg.get("model") or "").strip()
     if not model:
         raise ValueError("探针目标缺少模型名称。")
@@ -142,7 +151,7 @@ def translate_once(target_cfg: dict, source_text: str, source_lang: str, target_
                 "Return ONLY the translation with no explanation."
             ),
         },
-        {"role": "user", "content": str(source_text or "")[:4000]},
+        {"role": "user", "content": source_text},
     ]
     payload = {"model": model, "messages": messages, token_param: min(int(target_cfg.get("max_output_tokens") or 1200), 1200)}
     endpoint, headers, payload = hs_connect.prepare(base_url, headers, payload)
@@ -211,18 +220,24 @@ def run_active_probe(
     translator = translate_fn or translate_once
     judge = judge_fn or evaluate_gemba_mqm
 
-    selected_seeds = [s for s in (seeds or []) if str(s.get("source_text") or "").strip()][:budget]
+    # Validate the entire selected batch before making a paid call or saving a result.
+    selected_seeds = []
+    for seed in seeds or []:
+        src = str(seed.get("source_text") or "").strip()
+        if not src:
+            continue
+        _validate_probe_length(src)
+        raw_pair = re.sub(r"(?:->|→)", ">", str(seed.get("pair") or "").strip())
+        pair = Plan.pairs([raw_pair])[0]
+        selected_seeds.append((seed, src, pair))
+        if len(selected_seeds) >= budget:
+            break
     results, errors = [], []
     flagged_total = 0
     saved_count = 0
 
-    for idx, seed in enumerate(selected_seeds):
-        src = str(seed.get("source_text") or "").strip()
-        pair = str(seed.get("pair") or "en>zh").strip()
-        if ">" in pair:
-            src_lang, tgt_lang = pair.split(">", 1)
-        else:
-            src_lang, tgt_lang = "en", "zh"
+    for idx, (seed, src, pair) in enumerate(selected_seeds):
+        src_lang, tgt_lang = pair.split(">", 1)
         outputs = []
         for target in resolved_targets:
             try:
@@ -245,13 +260,13 @@ def run_active_probe(
         # Optional semantic judge on suspicious outputs (or all outputs when single-model probe + judge enabled)
         if run_semantic_judge and outputs and (high_disagreement or any_det or len(outputs) == 1):
             judge_items = [
-                {"id": f"{idx}-{o['model']}", "pair": pair, "source_text": src, "translated_text": o["translation"]}
-                for o in outputs
+                {"id": f"{idx}-{position}", "pair": pair, "source_text": src, "translated_text": o["translation"]}
+                for position, o in enumerate(outputs)
             ]
             jrep = judge(settings, judge_items, max_calls=len(judge_items))
             by_id = {r["id"]: r for r in jrep.get("results") or []}
-            for o in outputs:
-                o["semantic_verdict"] = by_id.get(f"{idx}-{o['model']}")
+            for o, item in zip(outputs, judge_items):
+                o["semantic_verdict"] = by_id.get(item["id"])
             for jerr in jrep.get("errors") or []:
                 errors.append({"seed_id": seed.get("seed_id") or f"seed-{idx + 1}", "model": "judge", "message": jerr.get("message", "")})
 
@@ -262,6 +277,10 @@ def run_active_probe(
 
         saved_ids = []
         if save_observed and is_flagged and knowledge is not None:
+            # Older generated seeds included the unmodified base translation.
+            reference = str(seed.get("reference_hint") or "")
+            if seed.get("synthetic") and seed.get("base_source_text") and seed["base_source_text"] != src:
+                reference = ""
             for o in outputs:
                 sem = o.get("semantic_verdict") or {}
                 suspicious_out = bool(o["deterministic_hits"] or sem.get("flagged") or high_disagreement)
@@ -278,12 +297,12 @@ def run_active_probe(
                 raw_code = str(sem.get("taxonomy_code") or seed.get("taxonomy_code") or "").strip()
                 valid_code = raw_code if raw_code in _TAXONOMY_CODES else ""
                 saved = knowledge.add_observed({
-                    "pair": pair if pair != "unknown>unknown" else "en>zh",
+                    "pair": pair,
                     "domain": str(seed.get("domain") or "general"),
                     "model_reported": o["model"],
                     "source_text": src,
                     "translated_text": o["translation"],
-                    "corrected_text": str(seed.get("reference_hint") or ""),
+                    "corrected_text": reference,
                     "taxonomy_code": valid_code,
                     "error_l2": "" if valid_code else raw_code,
                     "explanation": "；".join(reasons) + (f"（对照模型译文：{alt[:200]}）" if alt else ""),

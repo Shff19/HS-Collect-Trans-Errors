@@ -600,6 +600,74 @@ test("v1.3 new detectors, benchmark FN hotspots, blindspot plan, challenge seeds
   assert.ok(app.calls.some(c => c.url === "/api/knowledge/import/preview" && c.body.filename === "mqm.tsv"));
 });
 
+test("semantic results include all 30 rows and flag the last ten without another request", async () => {
+  const results = Array.from({length:30},(_,i) => ({source_text:`sample-${i+1}`,translated_text:"译文",flagged:i>=20,rationale:i>=20?"核对数字":"正常"}));
+  const app = start(url => url.endsWith("semantic-eval") ? {evaluated:30,flagged:10,results} : undefined);
+  await app.knowledge.handleClick({dataset:{knowledgeTab:"analytics"}},app.ctx);
+  await app.knowledge.handleSubmit(form("knowledge-semantic-eval",{limit:"30"}),app.ctx);
+  const html = await app.knowledge.renderView(app.ctx.api);
+  assert.equal(html.match(/sample-\d+/g)?.length,30);
+  assert.match(html,/sample-30/);
+  assert.equal(html.match(/核对数字/g)?.length,10);
+  assert.equal(html.match(/>检出<\/span>/g)?.length,10);
+  assert.equal(app.calls.filter(c => c.method === "POST").length,1);
+});
+
+test("probe rejects an oversized model list before submission and accepts four in order", async () => {
+  const app = start(() => ({results:[]}));
+  const draft = form("knowledge-active-probe",{models:"a, b，c,d,e"});
+  await assert.rejects(app.knowledge.handleSubmit(draft,app.ctx),/5 个模型.*最多.*4 个/);
+  assert.equal(app.calls.length,0);
+  assert.equal(app.closes,0);
+  assert.equal(draft.fields.models,"a, b，c,d,e");
+  draft.fields.models = "a, b，c,d,";
+  await app.knowledge.handleSubmit(draft,app.ctx);
+  assert.deepEqual(Array.from(app.calls[0].body.targets,t => t.model),["a","b","c","d"]);
+});
+
+test("semantic and probe failures never look like completed clean checks", async () => {
+  const error = {id:"row-1",seed_id:"seed-1",model:"m1",message:"请求超时 <img>"};
+  const app = start(url => {
+    if (url.endsWith("semantic-eval")) return {evaluated:0,flagged:0,results:[],errors:[error]};
+    if (url.endsWith("active-probe")) return {probed:1,flagged:0,results:[{outputs:[],disagreement:{disagreement_score:0}}],errors:[error]};
+  });
+  await app.knowledge.handleClick({dataset:{knowledgeTab:"analytics"}},app.ctx);
+  for (const id of ["knowledge-semantic-eval","knowledge-active-probe"]) {
+    await app.knowledge.handleSubmit(form(id,{models:"m1"}),app.ctx);
+    assert.match(app.notices.at(-1),/全部失败/);
+    const html = await app.knowledge.renderView(app.ctx.api);
+    assert.match(html,/请求超时 &lt;img&gt;/);
+    assert.doesNotMatch(html,/<img>|无显著分歧|0\.0%|检出 0 条|标疑 0 条/);
+  }
+});
+
+test("partial failures show usable results and distinguish calls from seeds", async () => {
+  const app = start(url => {
+    if (url.endsWith("semantic-eval")) return {evaluated:2,flagged:1,results:[],errors:[{id:"row-3",message:"超时"}]};
+    if (url.endsWith("active-probe")) return {probed:2,flagged:1,results:[{outputs:[{model:"m1",translation:"译文"}]},{outputs:[]}],
+      errors:[{model:"m2",message:"连接失败"},{model:"m1",message:"超时"},{model:"m2",message:"超时"}]};
+  });
+  await app.knowledge.handleClick({dataset:{knowledgeTab:"analytics"}},app.ctx);
+  await app.knowledge.handleSubmit(form("knowledge-semantic-eval"),app.ctx);
+  assert.match(app.notices.at(-1),/成功 2 条.*失败 1 条.*检出 1 条/);
+  await app.knowledge.handleSubmit(form("knowledge-active-probe",{models:"m1,m2"}),app.ctx);
+  assert.match(app.notices.at(-1),/有效 1 条.*调用失败 3 次/);
+  const html = await app.knowledge.renderView(app.ctx.api);
+  assert.match(html,/连接失败/);
+  assert.match(html,/无法比较/);
+  assert.doesNotMatch(html,/无显著分歧/);
+});
+
+test("oversized media is rejected before reading or uploading", async () => {
+  const app = start();
+  for (const [name,limit] of [["a.pdf",12],["b.jpg",8]]) {
+    const media = form("knowledge-media-extract");
+    media.querySelector = () => ({files:[{name,size:limit*1024*1024+1,get base64(){throw new Error("unexpected read");}}]});
+    await assert.rejects(app.knowledge.handleSubmit(media,app.ctx),new RegExp(`${limit} MiB`));
+  }
+  assert.equal(app.calls.length,0);
+});
+
 test("v1.4 semantic QA eval, active probe and PDF/OCR extraction workbench flows", async () => {
   const app = start((url, method) => {
     if (url === "/api/knowledge/semantic-eval" && method === "POST") {

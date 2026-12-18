@@ -36,9 +36,14 @@ SECURITY_HEADERS = {
 }
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
-IMPORT_PATH = "/api/knowledge/import/preview"
-IMPORT_LIMIT = 28 * 1024 * 1024
 DEFAULT_LIMIT = 1024 * 1024
+# Encoded request caps include Base64 expansion and JSON metadata. Decoded
+# files still have their own limits in knowledge_import and media_extract.
+UPLOAD_LIMITS = {
+    "/api/knowledge/import/preview": (28 * 1024 * 1024, "导入请求最多 28 MB。"),
+    "/api/media/extract-pdf": (17 * 1024 * 1024, "PDF 文件不能超过 12 MiB。"),
+    "/api/media/ocr": (12 * 1024 * 1024, "图片大小不能超过 8 MiB。"),
+}
 
 
 class LocalGuard:
@@ -84,10 +89,11 @@ class LocalGuard:
         if method not in SAFE_METHODS and headers.get("x-te-token") != self.token:
             return await self._refuse(scope, receive, send, "页面会话已失效，请刷新。", 403)
         if method not in SAFE_METHODS:
-            limit = IMPORT_LIMIT if scope["path"] == IMPORT_PATH else DEFAULT_LIMIT
+            limit, message = DEFAULT_LIMIT, "请求最多 1 MB。"
+            if method == "POST" and scope["path"] in UPLOAD_LIMITS:
+                limit, message = UPLOAD_LIMITS[scope["path"]]
             body = await self._read_limited(receive, limit)
             if body is None:
-                message = "导入请求最多 28 MB。" if limit == IMPORT_LIMIT else "请求最多 1 MB。"
                 return await self._refuse(scope, receive, send, message, 413)
             receive = self._replay(body, receive)
 

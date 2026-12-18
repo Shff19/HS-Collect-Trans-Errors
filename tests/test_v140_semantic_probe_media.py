@@ -198,6 +198,118 @@ class V140SemanticProbeMediaTests(unittest.TestCase):
         self.assertEqual(stored[0]["entry_type"], "observed")
         self.assertEqual(stored[0]["status"], "pending")
 
+    def test_mutations_do_not_reuse_original_reference_but_custom_seeds_keep_theirs(self):
+        knowledge = self.app.state.knowledge
+        original = "请勿等待 30 天。"
+        knowledge.add_observed({"pair": "en>zh", "source_text": "Do not wait 30 days.",
+                                "translated_text": "等待 30 天。", "corrected_text": original})
+        seeds = knowledge.generate_challenge_seeds()["items"]
+        self.assertEqual({s["mutation_type"] for s in seeds},
+                         {"number_magnitude", "negation_flip", "placeholder_boundary", "clause_modifier"})
+        # A previously exported synthetic seed can still carry its base sentence's answer.
+        legacy = dict(seeds[0], source_text="Do not wait 3000 days.", reference_hint=original)
+        custom = {"source_text": "Wait 50 days.", "pair": "en>zh", "reference_hint": "等待 50 天。"}
+        report = run_active_probe(knowledge, seeds=[*seeds, legacy, custom], max_probes=6,
+                                  targets=[{"model": "test"}], settings={"base_url": "https://example.test/v1"},
+                                  save_observed=True, translate_fn=lambda *_: "等待 1 天。")
+        self.assertEqual(report["saved_count"], 6)
+        saved = {row["source_text"]: row["corrected_text"] for row in self.app.state.store.all("knowledge_item")}
+        self.assertEqual(saved[custom["source_text"]], custom["reference_hint"])
+        self.assertEqual(saved["Do not wait 30 days."], original)
+        for seed in [*seeds, legacy]:
+            self.assertEqual(saved[seed["source_text"]], "")
+        self.assertTrue(all(not seed["reference_hint"] for seed in seeds))
+
+    def test_probe_validates_entire_budget_before_any_call_or_save(self):
+        valid = {"pair": "en>zh", "source_text": "Wait 30 days."}
+        for pair, size in [("unknown>unknown", 30), ("en>unknown", 30), ("", 30), ("en>zh", 4001), ("en>zh", 6000)]:
+            with self.subTest(pair=pair, size=size), patch("collector.active_probe.translate_once", return_value="等待 1 天。") as send:
+                response = self.client.post("/api/knowledge/active-probe", headers=self.headers, json={
+                    "seeds": [valid, {"pair": pair, "source_text": "x" * size}], "save_observed": True,
+                    "targets": [{"model": "test", "base_url": "https://example.test/v1"}],
+                })
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("4000" if size > 4000 else "语言对", response.json()["detail"])
+                send.assert_not_called()
+                self.assertEqual(self.app.state.store.all("knowledge_item"), [])
+
+    def test_probe_valid_boundaries_send_and_store_identical_text(self):
+        import httpx
+        sent = []
+
+        def provider(request):
+            messages = json.loads(request.content)["messages"]
+            self.assertIn("from en into zh-cn", messages[0]["content"])
+            sent.append(messages[-1]["content"])
+            return httpx.Response(200, json={"choices": [{"message": {"content": "等待 1 天。"}}]})
+
+        client = httpx.Client
+        texts = ["x" * (size - 4) + " 30." for size in (3999, 4000)]
+        with patch("httpx.Client", lambda **kw: client(transport=httpx.MockTransport(provider), **kw)):
+            run_active_probe(self.app.state.knowledge, seeds=[{"pair": "en>zh-cn", "source_text": text} for text in texts],
+                             targets=[{"model": "test"}], settings={"base_url": "https://example.test/v1"}, save_observed=True)
+        self.assertEqual(sent, texts)
+        self.assertCountEqual([item["source_text"] for item in self.app.state.store.all("knowledge_item")], texts)
+
+    def test_dual_track_excludes_failed_rows_and_aligns_implicit_ids(self):
+        rows = [{"source_text": "Empty"}, {"source_text": "Keep dry", "translated_text": "保持湿润"},
+                {"source_text": "Keep cool", "translated_text": "保持凉爽"},
+                {"source_text": "Wait 30 days", "translated_text": "等待 1 天"}]
+        with patch("collector.semantic_qa._single_shot_chat", side_effect=[
+            '{"has_error":true}', '{"has_error":false}', ValueError("超时")
+        ]) as send:
+            response = self.client.post("/api/knowledge/semantic-eval", headers=self.headers, json={"items": rows})
+        self.assertEqual(send.call_count, 3)
+        report = response.json()
+        self.assertEqual((report["evaluated"], len(report["errors"])), (2, 1))
+        dual = report["dual_track"]
+        self.assertEqual((dual["evaluated"], dual["missed_both"], dual["union_recall"]), (2, 1, 0.5))
+        self.assertEqual(dual["semantic_only_samples"][0]["source_text"], "Keep dry")
+        empty = dual_track_evaluate(rows, detectors=[{"mode": "number_mismatch"}], semantic_results=[])
+        self.assertEqual((empty["evaluated"], empty["missed_both"], empty["deterministic_only_catches"]), (0, 0, 0))
+        self.assertIsNone(empty["union_recall"])
+
+    def test_probe_judge_does_not_transfer_success_to_failed_same_name_target(self):
+        with patch("collector.semantic_qa._single_shot_chat", side_effect=[ValueError("超时"), '{"has_error":true}']):
+            report = run_active_probe(None, seeds=[{"source_text": "Wait 30 days", "pair": "en>zh"}],
+                                      targets=[{"model": "same", "base_url": f"https://{site}.example.test/v1"}
+                                               for site in ("a", "b")], settings={}, run_semantic_judge=True,
+                                      translate_fn=lambda *_: "等待 1 天")
+        first, second = report["results"][0]["outputs"]
+        self.assertIsNone(first["semantic_verdict"])
+        self.assertTrue(second["semantic_verdict"]["flagged"])
+        self.assertEqual(len(report["errors"]), 1)
+
+    def test_invalid_verdict_is_not_a_clean_translation(self):
+        items = [{"source_text": "Keep dry", "translated_text": "保持湿润"}]
+        result = evaluate_gemba_mqm({}, items, call_fn=lambda *_: '{}')
+        self.assertEqual((result["evaluated"], len(result["errors"])), (0, 1))
+        with self.assertRaises(ValueError):
+            evaluate_neural_qe("http://127.0.0.1:8090/score", items, call_fn=lambda *_: {"scores": [{}]})
+
+    def test_media_uploads_enforce_decoded_limits_without_relaxing_other_routes(self):
+        mib = 1024 * 1024
+        pdf = _build_minimal_pdf("Keep dry")
+        for route, limit, sample in [("extract-pdf", 12, pdf), ("ocr", 8, _TINY_PNG)]:
+            for size in (mib, 2 * mib, limit * mib, limit * mib + 1):
+                with self.subTest(route=route, size=size), patch("collector.media_extract._run_local_ocr", return_value=("Keep dry", "mock")) as ocr:
+                    padding = b" " * (size - len(sample))
+                    data = sample.replace(b"startxref", padding + b"startxref") if route == "extract-pdf" else sample + padding
+                    body = {"content_base64": base64.b64encode(data).decode("ascii")}
+                    if route == "ocr":
+                        body["mode"] = "local_ocr"
+                    response = self.client.post("/api/media/" + route, headers=self.headers, json=body)
+                    if size <= limit * mib:
+                        self.assertEqual(response.status_code, 200, response.text[:160])
+                        self.assertIn("Keep dry", response.json()["text"])
+                    else:
+                        self.assertEqual(response.status_code, 400)
+                        self.assertIn(f"{limit} MiB", response.json()["detail"])
+                        ocr.assert_not_called()
+        for route in ("/api/knowledge/semantic-eval", "/api/media/ocr-extra"):
+            self.assertEqual(self.client.post(route, headers=self.headers, content=b"x" * (mib + 1)).status_code, 413)
+        self.assertEqual(self.client.post("/api/media/ocr", headers=self.headers, content=b"x" * (13 * mib)).status_code, 413)
+
     def test_controlled_pdf_and_screenshot_ocr_extraction_and_routes(self):
         # 1. Pure-stdlib FlateDecode PDF extraction & default extractor
         pdf_bytes = _build_minimal_pdf("Source: Keep dry | Mistranslation: Keep wet | Error analysis: Opposite meaning", compress=True)

@@ -7,6 +7,7 @@ or rewrite target text.
 from __future__ import annotations
 
 import json
+import math
 import re
 from urllib.parse import urlsplit
 
@@ -95,7 +96,13 @@ def parse_gemba_response(content) -> dict:
     severity = "none" if raw_sev in ("none", "no_error", "无", "无错") else normalize_severity(raw_sev)
     if severity not in _VALID_JUDGE_SEVERITIES:
         severity = "unknown"
-    has_error = bool(obj.get("has_error", severity not in ("none", "unknown")))
+    has_error = obj.get("has_error")
+    if isinstance(has_error, str) and has_error.strip().lower() in ("true", "false"):
+        has_error = has_error.strip().lower() == "true"
+    if "has_error" not in obj and severity != "unknown":
+        has_error = severity != "none"
+    if not isinstance(has_error, bool):
+        raise ValueError("语义裁判未返回有效的错误判定。")
     if not has_error and severity == "unknown":
         severity = "none"
     code = str(obj.get("taxonomy_code") or "").strip()
@@ -153,15 +160,32 @@ def _single_shot_chat(settings: dict, messages: list[dict], *, max_tokens: int =
         raise ValueError("模型响应格式无效。") from exc
 
 
+def _evaluation_rows(items, limit=None):
+    # Assign implicit IDs only after filtering, identically for both tracks.
+    rows = []
+    seen = set()
+    for item in items or []:
+        if not all(str(item.get(key) or "").strip() for key in ("source_text", "translated_text")):
+            continue
+        item_id = str(item.get("id") or f"row-{len(rows) + 1}")
+        if item_id in seen:
+            raise ValueError("评测样本 ID 重复，无法对齐结果，请使用不同的 ID。")
+        seen.add(item_id)
+        rows.append({**item, "id": item_id})
+        if limit is not None and len(rows) >= limit:
+            break
+    return rows
+
+
 def evaluate_gemba_mqm(settings: dict, items: list[dict], *, max_calls: int = 10, call_fn=None) -> dict:
     """Run bounded single-shot GEMBA-MQM style LLM evaluation on items (no auto-retry)."""
     budget = max(1, min(int(max_calls or 10), 50))
     caller = call_fn or _single_shot_chat
-    selected = [i for i in (items or []) if str(i.get("source_text") or "").strip() and str(i.get("translated_text") or "").strip()][:budget]
+    selected = _evaluation_rows(items, budget)
     results, errors = [], []
     flagged = 0
-    for idx, item in enumerate(selected):
-        item_id = str(item.get("id") or f"row-{idx + 1}")
+    for item in selected:
+        item_id = item["id"]
         try:
             raw_content = caller(settings, gemba_mqm_prompt(item))
             verdict = parse_gemba_response(raw_content)
@@ -209,7 +233,7 @@ def evaluate_neural_qe(qe_url: str, items: list[dict], *, threshold: float = 0.7
     if not 0.05 <= float(threshold) <= 0.99:
         raise ValueError("QE 告警阈值须在 0.05 到 0.99 之间。")
     cap = max(1, min(int(max_items or 100), 100))
-    selected = [i for i in (items or []) if str(i.get("source_text") or "").strip() and str(i.get("translated_text") or "").strip()][:cap]
+    selected = _evaluation_rows(items, cap)
     if not selected:
         return {
             "mode": "neural_qe", "qe_url": clean_url, "threshold": round(float(threshold), 3),
@@ -218,12 +242,12 @@ def evaluate_neural_qe(qe_url: str, items: list[dict], *, threshold: float = 0.7
         }
     pairs = [
         {
-            "id": str(item.get("id") or f"row-{idx + 1}"),
+            "id": item["id"],
             "source": str(item.get("source_text") or "")[:_MAX_SEMANTIC_CHARS],
             "translation": str(item.get("translated_text") or "")[:_MAX_SEMANTIC_CHARS],
             "reference": str(item.get("corrected_text") or "")[:_MAX_SEMANTIC_CHARS],
         }
-        for idx, item in enumerate(selected)
+        for item in selected
     ]
     caller = call_fn or _single_shot_qe_post
     resp = caller(clean_url, {"pairs": pairs})
@@ -233,17 +257,17 @@ def evaluate_neural_qe(qe_url: str, items: list[dict], *, threshold: float = 0.7
     results = []
     flagged = 0
     for item, pair, entry in zip(selected, pairs, raw_scores):
-        if isinstance(entry, (int, float)):
-            score = float(entry)
-            spans = []
-            sev = "major" if score < threshold else "none"
-        elif isinstance(entry, dict):
-            score = float(entry.get("score", 0.0))
-            raw_spans = entry.get("error_spans") or []
-            spans = [str(s).strip()[:300] for s in raw_spans if str(s).strip()][:10] if isinstance(raw_spans, list) else []
-            sev = normalize_severity(entry.get("severity")) if entry.get("severity") else ("major" if score < threshold else "none")
-        else:
+        detail = entry if isinstance(entry, dict) else {}
+        raw_score = detail.get("score") if isinstance(entry, dict) else entry
+        try:
+            score = float(raw_score)
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise ValueError("神经 QE 分数条目格式无效。") from exc
+        if isinstance(raw_score, bool) or not math.isfinite(score):
             raise ValueError("神经 QE 分数条目格式无效。")
+        raw_spans = detail.get("error_spans") or []
+        spans = [str(s).strip()[:300] for s in raw_spans if str(s).strip()][:10] if isinstance(raw_spans, list) else []
+        sev = normalize_severity(detail["severity"]) if detail.get("severity") else ("major" if score < threshold else "none")
         is_flagged = score < threshold or bool(spans)
         if is_flagged:
             flagged += 1
@@ -286,21 +310,21 @@ def dual_track_evaluate(
                 compiled_detectors.append((clean, _compile_detector(clean)))
         except ValueError:
             continue
-    sem_by_id = {str(row.get("id")): bool(row.get("flagged") or row.get("has_error")) for row in (semantic_results or [])}
     sem_detail = {str(row.get("id")): row for row in (semantic_results or [])}
 
     det_caught = sem_caught = union_caught = sem_only = det_only = missed_both = 0
     sem_only_samples = []
     evaluated = 0
-    for idx, item in enumerate(items or []):
-        src = str(item.get("source_text") or "").strip()
-        bad = str(item.get("translated_text") or "").strip()
-        if not src or not bad:
-            continue
+    for item in _evaluation_rows(items):
+        item_id = item["id"]
+        detail = sem_detail.get(item_id)
+        if detail is None:
+            continue  # A failed evaluation is neither a hit nor a miss.
+        src = str(item["source_text"]).strip()
+        bad = str(item["translated_text"]).strip()
         evaluated += 1
-        item_id = str(item.get("id") or f"row-{idx + 1}")
         d_hit = any(_check_single(clean, src, bad, comp) for clean, comp in compiled_detectors)
-        s_hit = bool(sem_by_id.get(item_id, False))
+        s_hit = bool(detail.get("flagged") or detail.get("has_error"))
         if d_hit:
             det_caught += 1
         if s_hit:
@@ -310,7 +334,6 @@ def dual_track_evaluate(
         if s_hit and not d_hit:
             sem_only += 1
             if len(sem_only_samples) < 15:
-                detail = sem_detail.get(item_id, {})
                 sem_only_samples.append({
                     "id": item_id,
                     "pair": item.get("pair") or "",

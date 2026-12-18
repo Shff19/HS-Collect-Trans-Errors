@@ -1006,6 +1006,28 @@ test("a list refresh updates open detail navigation without replacing its form",
   assert.match(app.nodes.get("#case-navigation").innerHTML,/本页第 1 \/ 2 条/);
 });
 
+test("workbench dialogs use their visible heading as the accessible name", () => {
+  const html = fs.readFileSync(path.join(__dirname,"../web/index.html"),"utf8");
+  for (const id of ["editor","article-dialog","quick-jump"]) {
+    const dialog = html.match(new RegExp(`<dialog id="${id}"[^>]*>[\\s\\S]*?</dialog>`))[0];
+    const title = dialog.match(/aria-labelledby="([^"]+)"/)?.[1];
+    assert.ok(title && dialog.includes(`<h2 id="${title}">`),id);
+  }
+});
+
+test("continuous review reanchors keyboard focus to the rendered queue button", async () => {
+  const items = [candidate("one"),candidate("two")];
+  const app = start(url => url.startsWith("/api/cases?") ? response(page(items)) : url.startsWith("/api/cases/") ? response({case:items.find(c => url.endsWith(c.id)),history:[]}) : undefined);
+  await tick();
+  let focused = false;
+  app.nodes.set('[data-action="start-review"]',{focus() { focused = true; }});
+  await app.click({action:"start-review"});
+  assert.equal(focused,true);
+  focused = false;
+  await app.click({action:"skip-review"});
+  assert.equal(focused,true);
+});
+
 test("skipping a review advances within its scope without writing or changing case status", async () => {
   const items = [candidate("one"),candidate("two")];
   const app = start(url => url.startsWith("/api/cases?") ? response(page(items)) : url.startsWith("/api/cases/") ? response({case:items.find(c => url.endsWith(c.id)),history:[]}) : undefined);

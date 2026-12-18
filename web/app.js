@@ -333,9 +333,14 @@ if (typeof document !== "undefined") {
     const box = form.querySelector("#review-readiness");
     if (box) box.innerHTML = readiness(Object.fromEntries(new FormData(form)),state.activeCase?.status,true);
   }
+  function focusReviewEntry() {
+    // Refresh replaces the initiating button. Give showModal a live return target.
+    if (state.view === "cases" && !$("dialog[open]")) $('[data-action="start-review"]')?.focus?.();
+  }
   async function nextPending() {
     const queue = state.queue;
     if (!queue) return;
+    focusReviewEntry();
     const serial = ++detailSerial;
     let page = 1;
     while (true) {
@@ -1031,6 +1036,7 @@ if (typeof document !== "undefined") {
           await refresh(); return;
         }
         state[manual ? "articleDirty" : "editorDirty"] = false;
+        const leavingQueue = !manual && !next && state.queue;
         dialog.close();
         const serial = ++detailSerial;
         notice(message);
@@ -1046,6 +1052,7 @@ if (typeof document !== "undefined") {
           state.queue = null;
         }
         await refresh();
+        if (leavingQueue && serial === detailSerial) focusReviewEntry();
       }
     });
   });
