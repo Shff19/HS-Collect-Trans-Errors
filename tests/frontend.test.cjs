@@ -16,7 +16,9 @@ const boot = {version:"test", token:"session", default_plan:{search:"google_news
 
 // Run the actual browser entrypoint with a minimal DOM, retaining async handlers.
 function form(id, fields={}, dataset={}) {
-  const result = {id,fields,dataset,errors:[],querySelectorAll:() => [],querySelector:() => null,prepend(node) { this.errors.push(node); }};
+  const result = {id, fields, dataset, errors:[], attrs:{},
+    setAttribute(k,v) { this.attrs[k] = v; }, removeAttribute(k) { delete this.attrs[k]; },
+    querySelectorAll:() => [], querySelector:() => null, prepend(node) { this.errors.push(node); }};
   return result;
 }
 class FormDataStub {
@@ -61,12 +63,34 @@ test("failed bootstrap can recover through the refresh button", async () => {
     if (url === "/api/bootstrap" && failed) { failed = false; return Promise.reject(new Error("offline")); }
   });
   await tick();
-  assert.equal(app.nodes.get("#notice").textContent, "offline");
+  assert.match(app.nodes.get("#content").innerHTML, /无法读取工作台.*重试/);
+  assert.doesNotMatch(app.nodes.get("#content").innerHTML, /offline/);
   await app.click({}, "refresh");
   assert.equal(app.requests.filter(r => r.url === "/api/bootstrap").length, 2);
   assert.match(app.nodes.get("#content").innerHTML, /累计案例/);
   assert.equal(app.nodes.get("#content").attrs["aria-busy"], "false");
   assert.equal(app.nodes.get("#notice").hidden, true);
+});
+
+test("a second submit is ignored until the plan request settles", async () => {
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const app = start(url => url === "/api/plans" ? pending : undefined);
+  await tick();
+  await app.click({action:"new-plan",mode:"rules"});
+  const draft = form("plan-form",{name:"One save"});
+  const save = {disabled:false}, locked = {disabled:true};
+  draft.querySelectorAll = () => [save, locked];
+  const first = app.submit(draft);
+  await app.submit(draft);
+  assert.equal(app.requests.filter(r => r.url === "/api/plans").length, 1);
+  assert.equal(draft.attrs["aria-busy"], "true");
+  assert.equal(save.disabled, true);
+  release(response({id:"saved"}));
+  await first;
+  assert.equal(draft.attrs["aria-busy"], undefined);
+  assert.equal(save.disabled, false);
+  assert.equal(locked.disabled, true);
 });
 
 test("a non-JSON success response cannot report a saved plan or discard its draft", async () => {
@@ -95,9 +119,9 @@ test("malformed bootstrap remains retryable instead of caching an invalid sessio
   const app = start(url => url === "/api/bootstrap" && malformed
     ? {ok:true,json:async () => { throw new SyntaxError("HTML response"); }} : undefined);
   await tick();
-  assert.match(app.nodes.get("#notice").textContent,/无法识别/);
+  assert.match(app.nodes.get("#content").innerHTML,/无法识别.*重试/);
   malformed = false;
-  await app.click({},"refresh");
+  await app.click({},"retry-load");
   assert.equal(app.requests.filter(r => r.url === "/api/bootstrap").length,2);
   assert.match(app.nodes.get("#content").innerHTML,/累计案例/);
 });
