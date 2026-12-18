@@ -183,6 +183,12 @@ class Knowledge:
             if (index == 0 and "severity_original" not in source and body.get("intake_version") == "observed-v1"
                     and not body.get("reviews") and not body.get("classification_history")):
                 source = {**body, **source}
+            # Before per-source annotations, only the observed primary had these
+            # immutable fields. Missing secondary annotations mean no known detail.
+            if "error_spans" not in source:
+                primary = body if index == 0 and body.get("intake_version") == "observed-v1" else {}
+                source = {"error_spans": primary.get("error_spans", []), "prev_context": primary.get("prev_context", ""),
+                          "next_context": primary.get("next_context", ""), "severity": primary.get("severity", "unknown"), **source}
             if all(source.get(key) == value for key, value in candidate.items()):
                 return True
         return False
@@ -264,6 +270,7 @@ class Knowledge:
             "entry_type", "source_text", "translated_text", "corrected_text", "explanation",
             "model_reported", "domain", "error_l1", "error_l2", "citation_kind", "source_title",
             "taxonomy_code", "context", "prevention", "severity_original",
+            "error_spans", "prev_context", "next_context", "severity",
         )}
         with self.store.connect(True) as conn:
             row = conn.execute("SELECT body FROM records WHERE kind='knowledge_item' AND fingerprint=?", [key]).fetchone()
@@ -1199,7 +1206,7 @@ class Knowledge:
                 "taxonomy_code": base.get("taxonomy_code") or "",
                 "source_text": mutated_source,
                 "base_source_text": base.get("source_text") or "",
-                "reference_hint": base.get("corrected_text") or "",
+                "reference_hint": "",  # The base translation does not describe the mutated source.
                 "expected_trap": expected_trap,
             })
 
