@@ -780,6 +780,7 @@ def parse_model_cases(value):
 
 
 def model_cases(settings, text, plan):
+    from . import hs_connect
     if not settings.get("model"):
         raise ValueError("请先配置提取模型。")
     headers = {"Content-Type": "application/json"}
@@ -790,9 +791,10 @@ def model_cases(settings, text, plan):
                settings["token_parameter"]: settings["max_output_tokens"]}
     if settings["json_mode"]:
         payload["response_format"] = {"type": "json_object"}
+    endpoint, headers, payload = hs_connect.prepare(settings["base_url"], headers, payload)
     try:
         with httpx.Client(timeout=httpx.Timeout(90, connect=15), follow_redirects=False, trust_env=False) as client:
-            with client.stream("POST", settings["base_url"] + "/chat/completions", headers=headers, json=payload) as response:
+            with client.stream("POST", endpoint, headers=headers, json=payload) as response:
                 if response.status_code != 200:
                     hint = {400: "请检查 JSON 模式、Token 参数与该模型的兼容性",
                             401: "请检查 API Key 是否有效", 403: "请检查账号或模型访问权限",
@@ -805,16 +807,12 @@ def model_cases(settings, text, plan):
                     if size > 2 * 1024 * 1024:
                         raise ValueError("模型响应过大。")
                     chunks.append(chunk)
-        obj = json.loads(b"".join(chunks))
+        obj = hs_connect.as_chat(json.loads(b"".join(chunks)))
         if not isinstance(obj, dict) or not isinstance(obj.get("choices"), list) or not obj["choices"]:
             raise ValueError("模型响应缺少有效 choices；请确认地址支持 Chat Completions 协议。")
         choice = obj["choices"][0]
         if not isinstance(choice, dict) or not isinstance(choice.get("message"), dict):
             raise ValueError("模型响应缺少有效 message。")
-        if choice.get("finish_reason") == "length":
-            raise ValueError("模型输出被截断，本次未采用；请提高最大输出 Token 或改用输出更精简的模型。")
-        if choice.get("finish_reason") not in (None, "stop") or choice["message"].get("refusal"):
-            raise ValueError("模型拒绝或未正常完成，本次未采用。")
         return parse_model_cases(choice["message"].get("content"))
     except httpx.HTTPError as exc:
         raise ValueError("模型连接失败或超时，本工具不会自动重试此请求。") from exc

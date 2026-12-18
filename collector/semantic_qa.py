@@ -121,6 +121,7 @@ def parse_gemba_response(content) -> dict:
 
 
 def _single_shot_chat(settings: dict, messages: list[dict], *, max_tokens: int = 600) -> str:
+    from . import hs_connect
     if not settings.get("model"):
         raise ValueError("请先在「提取模型」页面配置可用模型。")
     base_url = validate_qe_url(settings.get("base_url", ""))
@@ -135,10 +136,11 @@ def _single_shot_chat(settings: dict, messages: list[dict], *, max_tokens: int =
         payload["response_format"] = {"type": "json_object"}
     try:
         with httpx.Client(timeout=httpx.Timeout(60, connect=15), follow_redirects=False, trust_env=False) as client:
-            resp = client.post(base_url + "/chat/completions", headers=headers, json=payload)
+            endpoint, headers, payload = hs_connect.prepare(base_url, headers, payload)
+            resp = client.post(endpoint, headers=headers, json=payload)
             if resp.status_code != 200:
                 raise ValueError(f"模型服务返回 HTTP {resp.status_code}（本工具不自动重试）。")
-            body = resp.json()
+            body = hs_connect.as_chat(resp.json())
             choice = body["choices"][0]
             if choice.get("finish_reason") not in (None, "stop") or choice.get("message", {}).get("refusal"):
                 raise ValueError("模型拒绝或输出截断，本次未采用。")

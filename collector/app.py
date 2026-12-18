@@ -41,7 +41,7 @@ CASE_FILTERS = ("q", "status", "source_lang", "target_lang", "region", "content_
                 "analysis_basis", "extraction_method", "plan_id", "start_date", "end_date", "run_id", "case_ids")
 KNOWLEDGE_FILTERS = ("q", "entry_type", "status", "pair", "domain", "taxonomy_code")
 KNOWLEDGE_RULE_FILTERS = ("q", "status", "pair", "taxonomy_code")
-STATIC_ASSETS = ("app.js", "style.css", "knowledge.js", "common.js")
+STATIC_ASSETS = ("app.js", "style.css", "knowledge.js", "common.js", "hs-connect.js")
 # Batch selection scope: up to 200 ids of 32 hex characters plus separators.
 CASE_IDS_LIMIT = 200 * 33
 
@@ -311,6 +311,11 @@ def _collection_routes(app, store, runner, knowledge):
             return saved
         # Read and write in one transaction so two saves cannot drop each other's secret.
         return public_settings(store.update_setting(merge))
+
+    @app.post("/api/settings/models")
+    def list_models(body: ModelSettings):
+        from .hs_connect import connect
+        return connect({"action": "models", "url": body.base_url, "key": body.api_key})
 
     @app.post("/api/settings/test")
     def test_settings(body: ModelSettings | None = None):
