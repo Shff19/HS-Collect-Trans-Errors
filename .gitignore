@@ -1,4 +1,5 @@
 data/
+*.hsapi
 .venv/
 __pycache__/
 *.py[cod]

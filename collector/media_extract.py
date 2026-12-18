@@ -316,6 +316,7 @@ def _run_local_ocr(data: bytes, mime: str) -> tuple[str, str]:
 
 
 def _run_vision_llm_ocr(data: bytes, mime: str, settings: dict) -> str:
+    from . import hs_connect
     if not settings or not settings.get("model"):
         raise ValueError("vision_llm 模式须先在「提取模型」页面配置支持视觉输入的模型。")
     base_url = validate_qe_url(settings.get("base_url") or "")
@@ -347,10 +348,11 @@ def _run_vision_llm_ocr(data: bytes, mime: str, settings: dict) -> str:
     }
     try:
         with httpx.Client(timeout=httpx.Timeout(60, connect=15), follow_redirects=False, trust_env=False) as client:
-            resp = client.post(base_url + "/chat/completions", headers=headers, json=payload)
+            endpoint, headers, payload = hs_connect.prepare(base_url, headers, payload)
+            resp = client.post(endpoint, headers=headers, json=payload)
             if resp.status_code != 200:
                 raise ValueError(f"视觉模型返回 HTTP {resp.status_code}（本工具不自动重试）。")
-            body = resp.json()
+            body = hs_connect.as_chat(resp.json())
             choice = body["choices"][0]
             if choice.get("finish_reason") not in (None, "stop") or choice.get("message", {}).get("refusal"):
                 raise ValueError("视觉模型拒绝或输出截断。")

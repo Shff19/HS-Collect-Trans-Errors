@@ -30,6 +30,14 @@ python run.py --stop          # 按实例锁停掉本目录已启动的进程
 
 依赖：`fastapi>=0.115,<1`、`uvicorn>=0.34,<1`、`httpx>=0.28,<1`、`defusedxml>=0.7,<1`、`openpyxl>=3.1.5,<4`。
 
+## 接入提取模型
+
+在「提取模型 → 快速添加 API」选服务商并填 Key，或粘贴网关地址和 Key；本机免密服务可留空。获取或手填模型 ID 后，「测试并保存」向所选模型发送一条模拟错译，检查返回的案例能否在正文里定位。请求可能计费。目录不可读可跳过；仅保存不验证生成。高级设置支持本地解析 cURL 和口令加密的 `.hsapi`。
+
+Azure OpenAI 请使用 `https://你的资源名.openai.azure.com/openai/v1`，模型 ID 填部署名；提取模型的地址不接受查询参数。
+
+网页提取、语义 QA、主动探针和截图识别共用协议适配。截图需模型支持视觉输入。提取模型是分析工具，不能据此认定它是案例中的出错模型。
+
 ## 目录结构
 
 ```text
@@ -218,7 +226,7 @@ node --test --test-isolation=none tests/knowledge_frontend.test.cjs
 | POST / PUT | `/api/plans`、`/api/plans/{id}` | 新建 / 修改采集计划 |
 | POST | `/api/plans/{id}/run` | 执行计划 |
 | POST | `/api/runs/{id}/cancel` | 取消执行 |
-| GET / PUT / POST | `/api/settings`、`/api/settings/test` | 模型设置（密钥由后端加密或走环境变量）/ 单次样本连通性与协议自测 |
+| GET / PUT / POST | `/api/settings`、`/api/settings/models`、`/api/settings/test` | 模型设置（密钥由后端加密或走环境变量）/ 获取目录 / 单次样本连通性与协议自测 |
 | GET | `/api/cases` | 案例分页（`page`、`page_size` ≤ 100）；默认完整记录，`view=summary` 返回列表字段和 `evidence_count`，`view=ids` 仅返回 `{id}`。三种视图共用完整证据搜索、`run_id` / `case_ids` / `analysis_basis` / `extraction_method` 等筛选、`sort` 排序和总数 |
 | GET / PUT | `/api/cases/{id}` | 案例详情 / 人工复核 |
 | GET | `/api/articles`、`/api/articles/{id}` | 来源文章列表与详情（列表支持 `run_id`） |

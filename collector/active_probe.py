@@ -123,7 +123,8 @@ def _same_origin(url_a: str, url_b: str) -> bool:
 
 
 def translate_once(target_cfg: dict, source_text: str, source_lang: str, target_lang: str) -> str:
-    """Single-shot translation call to an OpenAI-compatible endpoint (never auto-retries)."""
+    """Single-shot translation call using the configured model protocol."""
+    from . import hs_connect
     model = str(target_cfg.get("model") or "").strip()
     if not model:
         raise ValueError("探针目标缺少模型名称。")
@@ -144,12 +145,13 @@ def translate_once(target_cfg: dict, source_text: str, source_lang: str, target_
         {"role": "user", "content": str(source_text or "")[:4000]},
     ]
     payload = {"model": model, "messages": messages, token_param: min(int(target_cfg.get("max_output_tokens") or 1200), 1200)}
+    endpoint, headers, payload = hs_connect.prepare(base_url, headers, payload)
     try:
         with httpx.Client(timeout=httpx.Timeout(60, connect=15), follow_redirects=False, trust_env=False) as client:
-            resp = client.post(base_url + "/chat/completions", headers=headers, json=payload)
+            resp = client.post(endpoint, headers=headers, json=payload)
             if resp.status_code != 200:
                 raise ValueError(f"模型 {model} 返回 HTTP {resp.status_code}（不自动重试）。")
-            body = resp.json()
+            body = hs_connect.as_chat(resp.json())
             choice = body["choices"][0]
             if choice.get("finish_reason") not in (None, "stop") or choice.get("message", {}).get("refusal"):
                 raise ValueError(f"模型 {model} 拒绝或截断。")

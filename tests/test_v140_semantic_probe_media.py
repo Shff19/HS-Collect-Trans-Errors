@@ -13,7 +13,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from collector import VERSION
-from collector.active_probe import compute_disagreement, run_active_probe
+from collector.active_probe import compute_disagreement, run_active_probe, translate_once
 from collector.app import create_app
 from collector.extract import article_document
 from collector.media_extract import detect_image_mime, extract_image_ocr, extract_pdf_text
@@ -57,6 +57,42 @@ _TINY_PNG = (
 
 
 class V140SemanticProbeMediaTests(unittest.TestCase):
+    def test_saved_native_connections_are_used_in_qa_probes_and_vision(self):
+        import httpx
+        from collector.schema import ModelSettings
+
+        def provider(request):
+            payload = json.loads(request.content)
+            self.assertNotIn("authorization", request.headers)
+            if request.url.path == "/v1/messages":
+                self.assertEqual(request.headers["x-api-key"], "test-credential")
+                self.assertIn("system", payload)
+                return httpx.Response(200, json={"content": [{"type": "text", "text": '{"has_error":true}'}]})
+            if request.url.path == "/openai/v1/responses":
+                self.assertEqual(request.headers["api-key"], "test-credential")
+                self.assertEqual(payload["input"][-1]["content"], "Keep dry")
+                return httpx.Response(200, json={"output_text": "保持干燥。", "status": "completed"})
+            self.assertEqual(request.url.path, "/v1beta/models/vision:generateContent")
+            self.assertEqual(request.headers["x-goog-api-key"], "test-credential")
+            image = payload["contents"][0]["parts"][1]["inlineData"]
+            self.assertEqual(image["mimeType"], "image/png")
+            self.assertEqual(base64.b64decode(image["data"]), _TINY_PNG)
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "Keep dry"}]}}]})
+
+        client = httpx.Client
+        settings = {"model": "vision", "key_env": "HS_TEST_EXTRACT_KEY"}
+        with patch.dict("os.environ", HS_TEST_EXTRACT_KEY="test-credential"), patch(
+            "httpx.Client", lambda **kw: client(transport=httpx.MockTransport(provider), **kw)
+        ):
+            settings["base_url"] = "https://relay.example/v1/messages"
+            qa = evaluate_gemba_mqm(settings, [{"source_text": "10 days", "translated_text": "12 天"}])
+            self.assertEqual(qa["flagged"], 1, qa["errors"])
+            settings = ModelSettings(**{**settings, "base_url": "https://demo.openai.azure.com/openai/v1/responses"}).model_dump()
+            self.assertEqual(translate_once(settings, "Keep dry", "en", "zh"), "保持干燥。")
+            settings["base_url"] = "https://relay.example/v1beta/models/vision:generateContent"
+            result = extract_image_ocr(_TINY_PNG, mode="vision_llm", settings=settings)
+            self.assertEqual(result["text"], "Keep dry")
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="v140-eval-"))
         self.app = create_app(self.tmp, testing=True)

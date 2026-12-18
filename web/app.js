@@ -529,8 +529,11 @@ if (typeof document !== "undefined") {
     return `<div class="help-box">显示最近 50 次任务。单线程采集，重复案例合并来源证据。取消会在当前网络请求返回后停止；已保存结果保留。模型超时不会自动重试。计数中的“新案例 · 合并”“线索”可点击查看本轮对应记录。</div><section class="panel">${runs.length ? runs.map(r => { const live = ["queued","running"].includes(r.status), errors = r.errors || [], shown = (r.events || []).length, logLabel = r.events_total > shown ? `查看运行日志与设置快照（最近 ${shown} 条，共 ${r.events_total} 条）` : "查看运行日志与设置快照"; return `<article class="run-card"><div class="top"><div class="pill-line">${badge(r.status,runNames)}<h3>${e(r.plan_name)}</h3><small>${r.automatic ? "定时" : "手动"} · ${time(r.created)}</small></div>${live ? `<button class="danger" data-cancel="${e(r.id)}"${r.cancel_requested ? " disabled" : ""}>${r.cancel_requested ? "等待停止…" : "取消任务"}</button>` : ""}</div>${live ? `<p class="run-live">${e(runProgress(r))}</p>` : ""}<div class="run-counts"><span>发现 <b>${r.counts.discovered || 0}</b></span><span>读取 <b>${r.counts.fetched || 0}</b></span><button type="button" class="count-link" data-run-cases="${e(r.id)}" title="查看本轮涉及的案例">新案例 <b>${r.counts.new_cases || 0}</b> · 合并 <b>${r.counts.duplicates || 0}</b></button><button type="button" class="count-link" data-run-articles="${e(r.id)}" title="查看本轮来源与线索">线索 <b>${r.counts.leads || 0}</b></button><span>跳过 <b>${r.counts.skipped || 0}</b></span><span>失败 <b>${r.counts.errors || 0}</b></span><span>LLM <b>${r.counts.llm_calls || 0}</b></span></div>${errors.length ? `<details><summary>任务错误详情（${errors.length}）</summary><ul class="compact">${errors.map(err => `<li>${e(err.message)}${err.url ? `　${link(err.url)}` : ""}</li>`).join("")}</ul></details>` : ""}${sourceHelp(r)}<details><summary>${logLabel}</summary><p class="form-note">开始：${time(r.started)}　结束：${time(r.finished)}　采集方式：${r.plan_snapshot?.use_llm ? "API 辅助提取" : "免模型采集"}　提取模型：${e(r.extractor_model || "未使用")}</p><details><summary>任务创建时的采集设置</summary><pre class="source-text">${e(JSON.stringify(r.plan_snapshot,null,2))}</pre></details>${[...r.events].reverse().map(event => `<div class="event"><time>${time(event.time)}</time><div>${e(event.message)}${event.url ? `<div class="cell-meta">${link(event.url)}</div>` : ""}</div></div>`).join("") || '<p class="form-note">任务尚未开始。</p>'}</details></article>`; }).join("") : empty("暂无运行记录","从采集计划中点击“立即采集”，或开启定时。")}</section>`;
   }
   function renderSettings() {
+    return `<div class="actions"><button type="button" class="primary" data-action="connect-api">＋ 快速添加 API</button></div>` + renderModelForm();
+  }
+  function renderModelForm() {
     const s = state.boot.settings;
-    return `<section class="panel settings-width"><div class="panel-head"><h3>兼容 OpenAI Chat Completions 的提取模型</h3><span class="badge">${s.has_key ? "已配置凭据" : "未保存凭据"}</span></div><div class="panel-body"><div class="help-box">用于把普通网页转换为案例数据。调用由本机 Python 发出；只发送当前网页正文和抽取要求。支持云端 API 或本机 Ollama / LM Studio 等兼容接口。<br>这里填写的模型是<strong>提取模型</strong>；案例中的<strong>出错模型</strong>必须另有网页证据。</div><form id="model-settings"><div class="form-grid"><div class="full">${input("base_url","API 基础地址",s.base_url,"url",'required placeholder="https://api.openai.com/v1"')}</div>${input("model","模型 ID",s.model,"text",'placeholder="填写供应商提供的模型 ID" maxlength="200"')}${input("key_env","密钥环境变量（优先于保存的密钥）",s.key_env,"text",'placeholder="例如 OPENAI_API_KEY"')}<div class="full">${input("api_key","API Key（留空保留现有密钥）","","password",'autocomplete="new-password"')}</div>${select("token_parameter","输出长度参数",{max_tokens:"max_tokens",max_completion_tokens:"max_completion_tokens"},s.token_parameter,null)}${input("max_output_tokens","最大输出 Token",s.max_output_tokens,"number",'min="500" max="16000" required')}<div class="full checks">${check("json_mode","发送 JSON mode（不支持时取消）",s.json_mode)}${check("clear_key","清除已保存的密钥",false)}</div></div><p class="form-note">Windows 下密钥使用当前用户 DPAPI 加密；网页不会读回密钥。非 Windows 请使用环境变量。定时 LLM 仅在计划中启用后运行，每轮调用数量由计划限制；保存设置不会调用模型。“测试连接与协议兼容”仅发送一条离线短样本（单次请求、不自动重试、不写入数据库）。</p><div class="actions"><button type="submit" class="primary">保存模型设置</button><button type="button" data-action="test-model">测试连接与协议兼容</button></div><p id="model-test-result" class="form-note" role="status" hidden></p></form></div></section>`;
+    return `<section class="panel settings-width"><div class="panel-head"><h3>提取模型设置</h3><span class="badge">${s.has_key ? "已配置凭据" : "未保存凭据"}</span></div><div class="panel-body"><div class="help-box">用于把普通网页转换为案例数据。调用由本机 Python 发出；只发送当前网页正文和抽取要求。支持 Chat Completions、Responses、Anthropic Messages、Gemini 和本机 Ollama。<br>这里填写的模型是<strong>提取模型</strong>；案例中的<strong>出错模型</strong>必须另有网页证据。</div><form id="model-settings"><div class="form-grid"><div class="full">${input("base_url","API 基础地址",s.base_url,"url",'required placeholder="https://api.openai.com/v1"')}</div>${input("model","模型 ID",s.model,"text",'placeholder="填写供应商提供的模型 ID" maxlength="200"')}${input("key_env","密钥环境变量（优先于保存的密钥）",s.key_env,"text",'placeholder="例如 OPENAI_API_KEY"')}<div class="full">${input("api_key","API Key（留空保留现有密钥）","","password",'autocomplete="new-password"')}</div>${select("token_parameter","输出长度参数",{max_tokens:"max_tokens",max_completion_tokens:"max_completion_tokens"},s.token_parameter,null)}${input("max_output_tokens","最大输出 Token",s.max_output_tokens,"number",'min="500" max="16000" required')}<div class="full checks">${check("json_mode","发送 JSON mode（不支持时取消）",s.json_mode)}${check("clear_key","清除已保存的密钥",false)}</div></div><p class="form-note">Windows 下密钥使用当前用户 DPAPI 加密；网页不会读回密钥。非 Windows 请使用环境变量。定时 LLM 仅在计划中启用后运行，每轮调用数量由计划限制；保存设置不会调用模型。“测试连接与协议兼容”仅发送一条模拟样本（单次请求、不自动重试、不写入数据库）。</p><div class="actions"><button type="submit" class="primary">保存模型设置</button><button type="button" data-action="test-model">测试连接与协议兼容</button></div><p id="model-test-result" class="form-note" role="status" hidden></p></form></div></section>`;
   }
   function openPlan(identifier, mode, cloneFrom=null) {
     const sourceExample = mode === "source" ? {name:"公开正文 · 免模型采集示例", search:"none", keywords:[], feed_urls:[],
@@ -761,6 +764,30 @@ if (typeof document !== "undefined") {
         notice(checkResult.ok
           ? `数据库与契约自检通过（SQLite ${checkResult.sqlite_integrity}）：案例 ${c.case || 0} · 来源 ${c.article || 0} · 知识 ${c.knowledge_item || 0} · 规则 ${c.knowledge_rule || 0} · 生产实例 ${c.production_instance || 0}，无结构或契约异常。`
           : `自检发现异常：${(checkResult.anomalies || []).join("；")}`, !checkResult.ok);
+      }
+      else if (button.dataset.action === "connect-api") {
+        await import("/assets/hs-connect.js");
+        const body = d => {
+          if (new URL(d.endpoint).search) throw Error("提取模型地址不支持查询参数。Azure 请使用资源的 /openai/v1 地址，模型填部署名。");
+          return {base_url:d.savedUrl, model:d.model, api_key:d.key, clear_key:!d.key,
+            json_mode:false, max_output_tokens:state.boot.settings.max_output_tokens || 4000};
+        };
+        HSConnect.open({
+          request:async d => {
+            if (d.action === "models") return api("/api/settings/models","POST", body(d));
+            const probe = await api("/api/settings/test","POST",body(d));
+            if (!probe.grounded) throw Error("模型已响应，但模拟错译未通过正文证据核验");
+            return probe;
+          },
+          save:async d => {
+            const saved = await api("/api/settings","PUT",body(d));
+            state.boot.settings = saved;
+            state.settingsDirty = false;
+            ++settingsRevision;
+            if (state.view === "settings") $("#content").innerHTML = renderedHtml = renderSettings();
+            notice("已保存提取模型");
+          }
+        });
       }
       else if (button.dataset.action === "test-model") {
         const form = $("#model-settings");
