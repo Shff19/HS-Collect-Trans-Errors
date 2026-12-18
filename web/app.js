@@ -259,13 +259,23 @@ if (typeof document !== "undefined") {
     if (!box) { box = document.createElement("div"); box.className = "dialog-error"; box.setAttribute("role","alert"); form.prepend(box); }
     box.textContent = message; box.scrollIntoView({block:"nearest"});
   }
+  const pendingForms = new WeakSet();
   async function submitting(form, action) {
-    const buttons = [...form.querySelectorAll('button[type="submit"]')];
+    if (pendingForms.has(form)) return;
+    pendingForms.add(form);
+    const buttons = [...form.querySelectorAll('button[type="submit"]')].filter(b => !b.disabled);
+    form.setAttribute("aria-busy", "true");
     buttons.forEach(b => { b.disabled = true; });
     form.querySelector(".dialog-error")?.remove();
     form.querySelector(".draft-saved")?.remove();
-    try { await action(); } catch (error) { dialogError(form,error.message); }
-    finally { buttons.forEach(b => { b.disabled = false; }); }
+    try { await action(); } catch (error) {
+      dialogError(form, error instanceof TypeError || error instanceof SyntaxError
+        ? "未能确认提交结果，请检查本机服务和已保存记录后再试。" : error.message);
+    } finally {
+      pendingForms.delete(form);
+      form.removeAttribute("aria-busy");
+      buttons.forEach(b => { b.disabled = false; });
+    }
   }
   function filterParams() { return new URLSearchParams(Object.entries(state.filters).filter(([,v]) => v)); }
   function selectionSummary() {
@@ -350,6 +360,7 @@ if (typeof document !== "undefined") {
     await nextPending();
   }
   async function refresh(options={}) {
+    if (!renderedView) $("#content").innerHTML = '<div class="workspace-loading" role="status" aria-label="正在连接本地工作台"></div>';
     const serial = ++state.serial, view = state.view;
     refreshController?.abort();
     const controller = refreshController = new AbortController();
@@ -430,7 +441,16 @@ if (typeof document !== "undefined") {
         state.filtersDirty = false; updateSelection();
         if ($("#editor").open && state.activeCase && !state.queue) $("#case-navigation").innerHTML = reviewNavigation(state.activeCase);
       }
-    } catch (error) { if (serial === state.serial && error.name !== "AbortError") notice(error.message,true); }
+    } catch (error) {
+      if (serial !== state.serial || error.name === "AbortError") return;
+      if (!renderedView) {
+        const reason = error.message?.includes("无法识别") ? "无法识别服务返回的内容，请检查本机服务版本。" : "请确认本机服务已启动。";
+        $("#content").innerHTML = `<div class="empty" role="alert"><h2>无法读取工作台</h2><p>${reason}</p><button type="button" class="primary" id="retry-load">重试</button></div>`;
+      } else {
+        notice(error instanceof TypeError || error instanceof SyntaxError
+          ? "未能刷新，请检查本机服务后重试。" : error.message, true);
+      }
+    }
     finally {
       if (serial === state.serial) {
         refreshController = null;
@@ -691,6 +711,7 @@ if (typeof document !== "undefined") {
   document.addEventListener("click", async event => {
     const button = event.target.closest("button"); if (!button || button.disabled) return;
     try {
+      if (button.id === "retry-load") { await refresh(); return; }
       if (!state.boot && button.id !== "refresh" && !button.dataset.close) {
         notice("尚未连接本地工作台，请点击刷新重试。",true); return;
       }
