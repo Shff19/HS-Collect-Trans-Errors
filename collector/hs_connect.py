@@ -5,6 +5,7 @@ import ipaddress
 import json
 import os
 import re
+import sys
 import tempfile
 import threading
 from urllib import error, parse, request
@@ -287,6 +288,9 @@ _lock = threading.RLock()
 
 
 def _dpapi(raw, decrypt=False):
+    if sys.platform != "win32":
+        raise OSError("DPAPI 仅适用于 Windows")
+
     import ctypes as c
     from ctypes import wintypes as w
 
