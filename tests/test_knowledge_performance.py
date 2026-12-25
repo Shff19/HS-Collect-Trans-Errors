@@ -4,10 +4,12 @@ import sqlite3
 import unittest
 from collections import Counter, defaultdict
 from contextlib import contextmanager
+from itertools import combinations
 from unittest.mock import patch
 
 from collector.knowledge import (
     ENTRY_TYPES, KNOWLEDGE_STATUSES, RULE_STATUSES, Knowledge, digest, family,
+    _jaccard_candidates, _jaccard_similarity,
 )
 from collector.store import Store
 from collector.taxonomy import TAXONOMY, classify
@@ -249,6 +251,65 @@ class KnowledgePerformanceTests(unittest.TestCase):
 
     def test_empty_dashboard_matches_original(self):
         self.assertEqual(self.knowledge.dashboard(), original_dashboard(self.knowledge))
+
+    def test_jaccard_candidates_preserve_all_exhaustive_matches(self):
+        # All nonempty subsets, in both size orders and with exact duplicates.
+        grams = [set(tokens) for size in range(1, 7) for tokens in combinations("abcdef", size)]
+        grams += grams[::-1]
+        for threshold in (0, 0.25, 0.5, 0.72, 1):
+            with self.subTest(threshold=threshold):
+                expected = {(i, j) for i, a in enumerate(grams) for j, b in enumerate(grams[:i])
+                            if len(a & b) / len(a | b) >= threshold}
+                actual = {(i, j) for i, candidates in _jaccard_candidates(grams, threshold)
+                          for j in candidates if _jaccard_similarity(grams[i], grams[j]) >= threshold}
+                self.assertEqual(actual, expected)
+
+    def test_similarity_groups_preserve_threshold_chains_and_pair_limits(self):
+        # Each end shares exactly 18/25 trigrams with the bridge, but only
+        # 11/25 with the other end. The bridge is processed last (rowid DESC).
+        whole = "abcdefghijklmnopqrstuvwxyz!"
+        expected = {}
+
+        def add(key, text, pair="en>zh", **fields):
+            expected[key] = self.item(id=key, pair=pair, source_text=text[:-1],
+                                      translated_text=text[-1:], sources=[],
+                                      created="2026-12-01T00:00:00+00:00", **fields)
+
+        add("outside-limit", whole)
+        add("bridge", whole)
+        add("left", whole[:20], pair="EN>ZH")
+        add("right", whole[-20:])
+        add("excluded", whole, status="deprecated")
+        add("note", whole, entry_type="source_note")
+        add("stats", whole, entry_type="statistical")
+        add("blank", "   !")
+        add("below", whole[:19], pair="en>ja", similar_group_id="old", similar_count=2)
+        add("other", whole, pair="en>ja")
+        add("short", "a中", pair="de>zh")
+        add("equivalent", " A  中", pair="de>zh")
+
+        with self.store.connect(True) as conn:
+            self.knowledge._cluster_similar_items(conn, max_per_pair=3)
+            changes = conn.total_changes
+            self.knowledge._cluster_similar_items(conn, max_per_pair=3)
+            self.assertEqual(conn.total_changes, changes)
+
+        for members in (["bridge", "left", "right"], ["equivalent", "short"]):
+            for key in members:
+                expected[key].update(similar_group_id="sim-" + digest(members)[:12], similar_count=len(members))
+        expected["below"].update(similar_group_id="", similar_count=0)
+        self.assertEqual({row["id"]: row for row in self.store.all("knowledge_item")}, expected)
+
+    def test_similarity_avoids_disjoint_and_already_connected_comparisons(self):
+        for i in range(40):
+            self.item(id=f"unique-{i}", source_text=chr(0x4e00 + i) * 5,
+                      translated_text=chr(0x5000 + i) * 5, sources=[])
+            self.item(id=f"copy-{i}", source_text="Keep dry", translated_text="保持湿润", sources=[])
+        with patch("collector.knowledge._jaccard_similarity", wraps=_jaccard_similarity) as compare:
+            self.knowledge.organize()
+        self.assertLessEqual(compare.call_count, 39)
+        for row in self.store.all("knowledge_item"):
+            self.assertEqual(row.get("similar_count", 0), 40 if row["id"].startswith("copy-") else 0)
 
     def test_lead_excerpts_match_full_body_reader_through_repeated_organization(self):
         for index, (status, text) in enumerate([
