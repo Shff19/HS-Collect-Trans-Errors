@@ -79,6 +79,26 @@ def _jaccard_similarity(a: set[str], b: set[str]) -> float:
     return inter / union if union else 0.0
 
 
+def _jaccard_candidates(grams, threshold):
+    """Yield each row and a superset of its possible matches among earlier rows."""
+    index = defaultdict(list)
+    for i, tokens in enumerate(grams):
+        if not 0 < threshold <= 1:
+            yield i, range(i)
+            continue
+        # J >= t implies at least t * len(tokens) shared grams. Round down
+        # conservatively. Omitting fewer than that many grams from the lookup
+        # leaves at least one shared gram; prefer the shortest posting lists.
+        required = max(1, int(threshold * len(tokens)))
+        postings = sorted((index[token] for token in tokens), key=len)
+        candidates = set()
+        for previous in postings[:len(tokens) - required + 1]:
+            candidates.update(previous)
+        for previous in postings:
+            previous.append(i)
+        yield i, candidates
+
+
 def _reviewers_this_round(reviews):
     approved = set()
     for review in reversed(reviews):
@@ -804,24 +824,20 @@ class Knowledge:
                     x = parent[x]
                 return x
 
-            def union(a, b):
-                ra, rb = find(a), find(b)
-                if ra != rb:
-                    parent[max(ra, rb)] = min(ra, rb)
-
-            for i in range(len(subset)):
+            for i, candidates in _jaccard_candidates(grams, threshold):
                 gi, li = grams[i], lengths[i]
                 if not li:
                     continue
-                for j in range(i + 1, len(subset)):
+                for j in candidates:
                     lj = lengths[j]
                     if not lj:
                         continue
                     # Upper bound on Jaccard from set sizes avoids unnecessary set intersections.
                     if min(li, lj) / max(li, lj) < threshold:
                         continue
-                    if _jaccard_similarity(gi, grams[j]) >= threshold:
-                        union(i, j)
+                    ri, rj = find(i), find(j)
+                    if ri != rj and _jaccard_similarity(gi, grams[j]) >= threshold:
+                        parent[max(ri, rj)] = min(ri, rj)
 
             clusters = defaultdict(list)
             for idx in range(len(subset)):
