@@ -63,7 +63,6 @@ import {
   validatePublicUrl,
 } from "./collector";
 import {
-  buildGroundedExcerptArticleText,
   checkQuickStopCondition,
   MAX_QUICK_ROUNDS,
   QuickCollectConfig,
@@ -1970,6 +1969,8 @@ export class MemoryStore {
     };
 
     const robotsCache = new Map<string, string | null>();
+    // Only reuse bodies fetched by this run, never seeded demo articles.
+    const pages = new Map<string, { article: ArticleRecord; dateBasis: string }>();
     let stopReason = "";
     let roundsDone = 0;
 
@@ -1996,9 +1997,6 @@ export class MemoryStore {
         const remainingCases =
           config.stop_mode === "duration" ? 5 : Math.max(1, config.max_cases - run.counts.new_cases);
         const batchSize = Math.min(5, Math.max(2, remainingCases));
-        const existingSnippets = [...this.cases.values()]
-          .slice(-20)
-          .map((c) => c.source_text.slice(0, 80));
 
         run.counts.llm_calls += 1;
         this.appendRunEvent(run, `第 ${roundsDone + 1} 轮模型联网搜索中（目标本轮补采约 ${batchSize} 条）…`);
@@ -2014,7 +2012,6 @@ export class MemoryStore {
             roundIndex: roundsDone,
             topic: config.topic,
             targetBatch: batchSize,
-            existingSnippets,
             signal: runController.signal,
           });
         } else {
@@ -2074,11 +2071,9 @@ export class MemoryStore {
           }
 
           // Try to fetch and ground against the real public webpage body (bounded timeout)
-          let article = [...this.articles.values()].find((a) => canonicalizeUrl(a.url) === url);
-          let dateBasis = "联网检索引用";
-          let groundedInFullBody = false;
+          let page = pages.get(url);
 
-          if (!article && !this.isHostBackedOff(host) && Date.now() + 2500 < deadlineMs) {
+          if (!page && !this.isHostBackedOff(host) && Date.now() + 2500 < deadlineMs) {
             const robotsOk = await checkRobotsAllowed(url, robotsCache, runController.signal);
             if (robotsOk) {
               const fetched = await safeFetchText(url, { timeoutMs: 5500, signal: runController.signal });
@@ -2089,36 +2084,22 @@ export class MemoryStore {
                     ? parseHtmlDocument(fetched.text, fetched.finalUrl)
                     : { title: item.source_title, published_date: item.published_date, date_basis: "公开网页正文", text: fetched.text.slice(0, 120_000) };
 
-                if (
-                  parsed.text.length >= 60 &&
-                  isGroundedInText(item.draft.source_text, parsed.text) &&
-                  isGroundedInText(item.draft.translated_text, parsed.text)
-                ) {
-                  groundedInFullBody = true;
-                  dateBasis = parsed.date_basis || "公开网页正文";
-                  const ctx = extractSurroundingContext(parsed.text, item.draft.source_text);
-                  if (!item.draft.prev_context && ctx.prev_context) item.draft.prev_context = ctx.prev_context;
-                  if (!item.draft.next_context && ctx.next_context) item.draft.next_context = ctx.next_context;
-                  if (!isGroundedInText(item.draft.evidence_quote, parsed.text)) {
-                    const matchedLine = parsed.text
-                      .split(/\r?\n/)
-                      .find((l) => isGroundedInText(item.draft.source_text, l) || isGroundedInText(item.draft.translated_text, l));
-                    if (matchedLine) item.draft.evidence_quote = matchedLine.slice(0, 480);
-                  }
-                  article = {
+                if (parsed.text.length >= 60) {
+                  const article: ArticleRecord = {
                     id: `art_${uid().slice(0, 12)}`,
                     url: canonicalizeUrl(fetched.finalUrl),
                     title: parsed.title || item.source_title,
                     published_date: parsed.published_date || item.published_date,
                     collected_at: isoNow(),
                     status: "collected",
-                    note: "模型快速采集并已核验完整公开正文。",
+                    note: "模型快速采集读取的公开正文。",
                     text: parsed.text,
                     plan_id: "__quick_model__",
                     run_id: run.id,
                     content_hash: sha256(parsed.text),
                   };
-                  this.articles.set(article.id, article);
+                  page = { article, dateBasis: parsed.date_basis || "公开网页正文" };
+                  pages.set(url, page);
                   run.counts.fetched += 1;
                 }
               } else {
@@ -2127,37 +2108,19 @@ export class MemoryStore {
             }
           }
 
-          if (!article) {
-            const excerptText = buildGroundedExcerptArticleText(item);
-            article = {
-              id: `art_${uid().slice(0, 12)}`,
-              url,
-              title: item.source_title,
-              published_date: item.published_date,
-              collected_at: isoNow(),
-              status: "collected",
-              note: "模型联网检索引用摘录（来源站受限或为动态页面，人工复核请对照原链接）。",
-              text: excerptText,
-              plan_id: "__quick_model__",
-              run_id: run.id,
-              content_hash: sha256(excerptText),
-            };
-            this.articles.set(article.id, article);
-            run.counts.fetched += 1;
+          const { source_text, translated_text, evidence_quote } = item.draft;
+          if (!page || ![source_text, translated_text, evidence_quote].every(
+            (value) => normalized(value) && isGroundedInText(value, page.article.text),
+          )) {
+            run.counts.skipped += 1;
+            this.appendRunEvent(run, "未读取有效正文或原文、错译、证据无法在同一正文定位，跳过候选。", url);
+            continue;
           }
-
-          if (!groundedInFullBody) {
-            item.draft.warnings = [
-              ...new Set([
-                ...item.draft.warnings,
-                "当前缓存为模型联网检索摘录，人工复核前请点击来源链接核对完整正文。",
-              ]),
-            ];
-            // Ensure evidence_quote is locatable in the cached excerpt text
-            if (!isGroundedInText(item.draft.evidence_quote, article.text)) {
-              item.draft.evidence_quote = item.draft.source_text;
-            }
-          }
+          const { article, dateBasis } = page;
+          this.articles.set(article.id, article);
+          const ctx = extractSurroundingContext(article.text, source_text);
+          if (!item.draft.prev_context) item.draft.prev_context = ctx.prev_context;
+          if (!item.draft.next_context) item.draft.next_context = ctx.next_context;
 
           const outcome = this.ingestExtractedDraft(
             run,
