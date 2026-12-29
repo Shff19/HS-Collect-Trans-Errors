@@ -9,13 +9,17 @@
 | 正式采集、复核和导出 | `python run.py` 或 `start.cmd` | 端口 8892，SQLite 保存在本机 `data/`，兼容原库。支持定时计划、真实模型探针和按来源分组导出。 |
 | 临时浏览示例 | `npm install` 后 `npm start` | 端口 3000，仅回环访问。TypeScript 内存库含示例，**重启服务清空改动**，不会读写正式库。联网快速采集仍可能收费；不支持真实模型探针，导出供试用。 |
 
-如果还在使用旧的内存版，请在关闭前导出需要保留的内容。已经随进程退出丢失的记录无法从 SQLite 找回。正式库可在启动前用环境变量 `TRANSLATION_ERRORS_DATA` 指定单独的数据目录。
+**从旧内存版迁移：** 请在关闭服务前进入案例库，清除筛选与勾选，导出案例 JSONL 并核对记录数；另行保存需要的来源正文和计划设置。案例 JSONL 仅用于留档，无法直接还原完整工作台。需要转入正式库的案例，请在 SQLite 工作台重新采集来源，在来源正文中人工补录并复核。关闭内存服务后无法找回未导出的改动。
+
+已有 SQLite 库沿用原 `data/` 目录；如需指定其他目录，请在启动前设置环境变量 `TRANSLATION_ERRORS_DATA`。
 
 ### 快速采集与来源复核
 
 在正式工作台「提取模型」中先配置并核对模型，再从概览或采集计划点「模型快速采集」。主题将用于公开检索，请勿输入私密内容。工作台从 Bing 新闻发现网页并读取正文，优先按结构化规则提取，必要时将正文发送至配置的模型。原文、错译和证据须能在正文中定位。每轮最多读取 20 页、调用模型 10 次；来源耗尽可能没有结果。自动案例仍需人工复核。
 
 可按新增案例数、运行时长或两者先到为止。仅按数量时另有 10 分钟上限，仅按时间时最多 100 条。计时从出队开始；取消或超时后在检查点停止，正在进行的请求可能稍后才返回。一次性任务不会新增定时计划。运行记录可追踪已入库结果和线索。
+
+演示版快速采集会将主题用于联网检索和模型请求；兼容接口还会收到本轮发现的公开文档片段。已有案例原文不会被附加到请求中，去重在本机完成。无法读取正文，或原文、错译、证据未能在同一正文中定位时，跳过该候选并在运行日志中记录。
 
 概览下方「统计来源」按网站汇总读取量最大的 20 个来源。转化率按有已通过案例的网页数除以有正文的网页数计算，同一网址多个快照只计一次，合并案例的各个证据网址均计入。手动重新统计可更新结果。
 
@@ -148,7 +152,7 @@ API 提取兼容 JSON 代码围栏、简短前言、顶层案例数组和文本�
 ```text
 python knowledge_cli.py "研究工作簿.xlsx"
 python knowledge_cli.py "研究工作簿.xlsx" --commit
-node --test --test-isolation=none tests/frontend.test.cjs tests/knowledge_frontend.test.cjs
+node --test tests/frontend.test.cjs tests/knowledge_frontend.test.cjs
 ```
 
 知识页的 CSV / JSONL 导出沿用已应用筛选；JSONL 保留完整来源和历史。知识已复核不等于原案例已复核，重构 / 统计 / 模式 / 研究线索不会进入原训练导出。采集模型仍由原设置页配置，密钥不返回前端。
@@ -214,7 +218,7 @@ python -m unittest discover -s tests -v
 node --check web/app.js
 node --test tests/frontend.test.cjs
 node --check web/knowledge.js
-node --test --test-isolation=none tests/knowledge_frontend.test.cjs
+node --test tests/knowledge_frontend.test.cjs
 ```
 
 测试使用临时数据库与离线网页样本，不访问真实采集站点或调用付费模型。覆盖调度与编辑并发、搜索方式保存、采集去重、多来源证据校验、发布日期范围、复核版本冲突、全文搜索与导出一致性、训练导出、本机访问防护，以及连接恢复、连续复核、保存失败保留输入、末页回退、证据高亮、未应用筛选、运行错误列表与任务回跳筛选、排序与批量导出范围。真实入口验证可通过 `TRANSLATION_ERRORS_DATA` 指定独立测试数据目录，再执行 `python run.py --no-browser --port 18892`。

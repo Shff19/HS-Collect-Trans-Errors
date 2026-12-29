@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import dns from "node:dns/promises";
 import test from "node:test";
+import { GoogleGenAI } from "@google/genai";
 import {
-  buildGroundedExcerptArticleText,
   checkQuickStopCondition,
   DEFAULT_GEMINI_QUICK_MODEL,
   extractCitationsFromSteps,
@@ -109,9 +110,7 @@ test("parseModelCasesJson & normalizeModelCaseCandidate enforce URL grounding an
   assert.equal(valid.draft.suggested_origin, "ai");
   assert.equal(valid.draft.suggested_model_name, "gpt-4o-mini");
 
-  const excerpt = buildGroundedExcerptArticleText(valid);
-  assert.ok(excerpt.includes("Click {{btn}} to proceed."));
-  assert.ok(excerpt.includes("点击 {{按钮}} 继续。"));
+  assert.equal(normalizeModelCaseCandidate({ ...parsed[0], evidence_quote: "" }, [], 0), null);
 
   // Private URL with no fallback citations is strictly dropped
   const dropped = normalizeModelCaseCandidate(parsed[1], [], 1);
@@ -134,18 +133,21 @@ test("resolveActiveQuickModel defaults to built-in Gemini model and supports cus
   assert.equal(custom.ready, true);
 });
 
-test("MemoryStore.enqueueQuickCollect runs autonomously, ingests grounded pending cases, and stops at max_cases", async () => {
+test("IPv6 model receives public documents only; each candidate must match the fetched body", async (t) => {
   const { MemoryStore } = await import("./store");
   const store = new MemoryStore();
   const initialCount = store.cases.size;
 
   // Configure custom OpenAI-compatible model so test exercises full queue -> runner -> ingestion deterministically
-  store.settings.base_url = "http://127.0.0.1:18080/v1";
+  store.settings.base_url = "http://[::1]:18080/v1";
   store.settings.model = "test-quick-model";
   store.settings.secret = "test-key";
 
-  const origFetch = globalThis.fetch;
-  globalThis.fetch = (async (input: string | URL | Request) => {
+  for (const row of store.cases.values()) row.source_text = `PRIVATE_LOCAL_${row.id}`;
+  const requests: string[] = [];
+  const body = "Original: Do not delete {{workspace}}.\nWrong translation: 请删除 {{工作区}}。\nCorrect: 请勿删除 {{workspace}}。\nOriginal: Save draft before exit.\nWrong translation: 退出后丢弃草稿。\nCorrect: 退出前保存草稿。";
+  t.mock.method(dns, "lookup", async () => [{ address: "93.184.216.34" }]);
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     if (url.includes("api.github.com/search/issues")) {
       return new Response(
@@ -154,7 +156,7 @@ test("MemoryStore.enqueueQuickCollect runs autonomously, ingests grounded pendin
             {
               html_url: "https://github.com/example/i18n/issues/99",
               title: "zh-CN mistranslation of placeholders and modal button",
-              body: "Original: Do not delete {{workspace}}.\nWrong translation: 请删除 {{工作区}}。\nCorrect: 请勿删除 {{workspace}}。\nOriginal: Save draft before exit.\nWrong translation: 退出后丢弃草稿。\nCorrect: 退出前保存草稿。",
+              body,
               created_at: "2026-12-20T10:00:00Z",
             },
           ],
@@ -162,13 +164,26 @@ test("MemoryStore.enqueueQuickCollect runs autonomously, ingests grounded pendin
         { status: 200, headers: { "content-type": "application/json" } },
       );
     }
-    if (url.includes("127.0.0.1:18080/v1/chat/completions")) {
+    if (url === "http://[::1]:18080/v1/chat/completions") {
+      requests.push(String(init?.body));
       return new Response(
         JSON.stringify({
           choices: [
             {
               message: {
                 content: JSON.stringify([
+                  {
+                    source_text: "Unreachable source",
+                    translated_text: "来源不可达",
+                    evidence_quote: "Unreachable source",
+                    source_url: "https://example.org/forbidden",
+                  },
+                  {
+                    source_text: "Do not delete {{workspace}}.",
+                    translated_text: "请删除 {{工作区}}。",
+                    evidence_quote: "fabricated quote",
+                    source_url: "https://github.com/example/i18n/issues/99",
+                  },
                   {
                     source_text: "Do not delete {{workspace}}.",
                     translated_text: "请删除 {{工作区}}。",
@@ -188,6 +203,14 @@ test("MemoryStore.enqueueQuickCollect runs autonomously, ingests grounded pendin
                     suggested_model_name: "demo-llm-v1",
                     attribution_quote: "Auto-translated via demo-llm-v1",
                   },
+                  ...[
+                    ["Invented source", "退出后丢弃草稿。", "Save draft before exit."],
+                    ["Save draft before exit.", "虚构译文", "Save draft before exit."],
+                    ["Save draft before exit.", "退出后丢弃草稿。", "fabricated quote"],
+                  ].map(([source_text, translated_text, evidence_quote]) => ({
+                    source_text, translated_text, evidence_quote,
+                    source_url: "https://github.com/example/i18n/issues/99",
+                  })),
                   {
                     source_text: "Save draft before exit.",
                     translated_text: "退出后丢弃草稿。",
@@ -212,11 +235,12 @@ test("MemoryStore.enqueueQuickCollect runs autonomously, ingests grounded pendin
         { status: 200, headers: { "content-type": "application/json" } },
       );
     }
-    // Simulated remote page fetch returns 403 so grounded-excerpt fallback is also verified
+    if (url.endsWith("/robots.txt")) return new Response("User-agent: *\nAllow: /");
+    if (url === "https://github.com/example/i18n/issues/99") return new Response(body);
     return new Response("Forbidden", { status: 403 });
-  }) as typeof fetch;
+  });
 
-  try {
+  {
     const run = store.enqueueQuickCollect({
       stop_mode: "cases",
       max_cases: 2,
@@ -232,6 +256,12 @@ test("MemoryStore.enqueueQuickCollect runs autonomously, ingests grounded pendin
 
     const done = store.runs.get(run.id)!;
     assert.equal(done.status, "completed");
+    assert.equal(requests.length, 1);
+    assert.match(requests[0], /Do not delete/);
+    assert.doesNotMatch(requests[0], /PRIVATE_LOCAL_/);
+    assert.equal(done.counts.skipped, 5);
+    assert.equal(done.counts.fetched, 1);
+    assert.deepEqual([...store.articles.values()].filter(a => a.run_id === run.id).map(a => a.text), [body]);
     assert.equal(done.counts.new_cases, 2);
     assert.equal(store.cases.size, initialCount + 2);
     assert.ok(done.events.some((ev) => ev.message.includes("目标采集数量")));
@@ -247,9 +277,33 @@ test("MemoryStore.enqueueQuickCollect runs autonomously, ingests grounded pendin
     const withSuggestion = newlyAdded.find((c) => c.source_text.includes("{{workspace}}"));
     assert.equal(withSuggestion?.suggested_origin, "ai");
     assert.equal(withSuggestion?.suggested_model_name, "demo-llm-v1");
-  } finally {
-    globalThis.fetch = origFetch;
   }
+});
+
+test("Gemini SDK request contains the chosen topic without any existing case text", async (t) => {
+  const { MemoryStore } = await import("./store");
+  const store = new MemoryStore();
+  for (const row of store.cases.values()) row.source_text = `PRIVATE_LOCAL_${row.id}`;
+  store.settings.base_url = "https://generativelanguage.googleapis.com";
+  store.settings.model = "gemini-test";
+  store.settings.secret = "test-key";
+  const requests: string[] = [];
+  t.mock.method(globalThis, "fetch", async () => new Response("Forbidden", { status: 403 }));
+  t.mock.method(dns, "lookup", async () => []);
+  t.mock.getter(GoogleGenAI.prototype, "interactions", () => ({
+    async create(payload: unknown) {
+      requests.push(JSON.stringify(payload));
+      throw new Error("401 test stop");
+    },
+  }));
+  const run = store.enqueueQuickCollect({ topic: "PUBLIC_TOPIC" });
+  for (let i = 0; i < 60 && ["queued", "running"].includes(store.runs.get(run.id)!.status); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(requests.length, 1);
+  assert.match(requests[0], /PUBLIC_TOPIC/);
+  assert.doesNotMatch(requests[0], /PRIVATE_LOCAL_|already-collected source snippets/);
+  assert.equal(store.runs.get(run.id)!.status, "completed_with_errors");
 });
 
 test("curated high-value internet cases are grounded in cached articles with valid public URLs and safe attribution", async () => {

@@ -372,8 +372,8 @@ export function normalizeModelCaseCandidate(
     : [];
   const errorSpans = rawSpans.length > 0 ? rawSpans : inferred.error_spans;
 
-  const evidenceQuote = String(raw.evidence_quote || "").trim().slice(0, 500) ||
-    `${sourceText} -> ${translatedText}`;
+  const evidenceQuote = String(raw.evidence_quote || "").trim();
+  if (!evidenceQuote || evidenceQuote.length > 500) return null;
   const analysisText = String(raw.error_analysis || "").trim().slice(0, 800) || inferred.analysis;
   const preventionText = String(raw.prevention || "").trim().slice(0, 600) || inferred.prevention;
   const contextText = String(raw.context || "").trim().slice(0, 240) || sourceTitle.slice(0, 120);
@@ -420,32 +420,10 @@ export function normalizeModelCaseCandidate(
   };
 }
 
-/**
- * Build a grounded search-excerpt snapshot when a remote site cannot be directly fetched
- * (e.g. robots disallow, 403 anti-bot, or dynamic JS SPA) while remaining strictly transparent.
- */
-export function buildGroundedExcerptArticleText(item: ModelDiscoveredCase): string {
-  const lines = [
-    "[联网检索摘录 · 来自当前模型联网检索引用，人工复核前请点击来源链接核对完整正文]",
-    `标题：${item.source_title}`,
-    `来源：${item.source_url}`,
-  ];
-  if (item.published_date) lines.push(`日期：${item.published_date}`);
-  lines.push("");
-  lines.push(`原文：${item.draft.source_text}`);
-  lines.push(`错误译文：${item.draft.translated_text}`);
-  if (item.draft.corrected_text) lines.push(`参考正译：${item.draft.corrected_text}`);
-  lines.push(`证据摘录：${item.draft.evidence_quote}`);
-  if (item.draft.attribution_quote) lines.push(`归属线索：${item.draft.attribution_quote}`);
-  if (item.draft.context) lines.push(`语境说明：${item.draft.context}`);
-  return lines.join("\n");
-}
-
 function buildQuickSearchPrompt(
   angle: { label: string; promptFocus: string },
   topic: string,
   batchSize: number,
-  existingSources: string[],
 ): { system: string; input: string } {
   const system = [
     "You are a senior translation quality assurance (LQA/MQM) researcher collecting high-value, real-world documented bilingual translation error cases from public web sources.",
@@ -457,10 +435,6 @@ function buildQuickSearchPrompt(
     "4. Output ONLY a JSON array inside a ```json ... ``` code block matching the requested fields.",
   ].join("\n");
 
-  const avoidSnippet = existingSources.length
-    ? `\nAvoid duplicating these already-collected source snippets:\n- ${existingSources.slice(0, 12).join("\n- ")}`
-    : "";
-
   const topicLine = topic
     ? `User focus preference: "${topic}". Combine this preference with the search angle below.`
     : "No narrow restriction was given; prioritize high-value, representative bilingual errors (especially involving zh-CN, en, ja, etc., with clear impact on software/AI/medical/legal/localization QA).";
@@ -469,7 +443,6 @@ function buildQuickSearchPrompt(
     `Search the web for ${batchSize} distinct, high-value, real documented translation error cases.`,
     `Search angle: ${angle.label} — ${angle.promptFocus}.`,
     topicLine,
-    avoidSnippet,
     "",
     "Return ONLY a ```json [...] ``` array where each object has these exact keys:",
     "{",
@@ -484,7 +457,7 @@ function buildQuickSearchPrompt(
     '  "error_spans": ["specific wrong phrase(s) in translated_text"],',
     '  "error_analysis": "concise Chinese root-cause analysis",',
     '  "prevention": "actionable Chinese QA/prompt/rule prevention advice",',
-    '  "evidence_quote": "verbatim quote or factual excerpt from the source explaining the error",',
+    '  "evidence_quote": "verbatim quote from the source explaining the error (max 500 characters)",',
     '  "context": "brief Chinese context of where the text appeared",',
     '  "source_url": "actual public http(s) URL from your Google Search results",',
     '  "source_title": "title of the source page",',
@@ -506,7 +479,6 @@ export async function runGeminiQuickSearchRound(options: {
   roundIndex: number;
   topic: string;
   targetBatch: number;
-  existingSnippets: string[];
   signal?: AbortSignal;
 }): Promise<QuickSearchRoundResult> {
   const angle = EXPLORATION_ANGLES[options.roundIndex % EXPLORATION_ANGLES.length];
@@ -514,7 +486,6 @@ export async function runGeminiQuickSearchRound(options: {
     angle,
     options.topic,
     Math.max(2, Math.min(6, options.targetBatch)),
-    options.existingSnippets,
   );
 
   const ai = new GoogleGenAI({
@@ -604,7 +575,7 @@ export async function runOpenAiCompatQuickRound(options: {
   const endpoint = `${options.baseUrl.replace(/\/+$/, "")}/chat/completions`;
   try {
     const parsed = new URL(endpoint);
-    const isLocal = ["localhost", "127.0.0.1", "::1"].includes(parsed.hostname);
+    const isLocal = ["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname);
     if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLocal)) {
       return {
         cases: [],
@@ -622,7 +593,7 @@ export async function runOpenAiCompatQuickRound(options: {
     .map((d, i) => `### Document ${i + 1}\nURL: ${d.url}\nTitle: ${d.title}\nDate: ${d.published_date}\nBody:\n${(d.inline_text || "").slice(0, 3500)}`)
     .join("\n\n");
 
-  const { system, input } = buildQuickSearchPrompt(angle, options.topic, options.targetBatch, []);
+  const { system, input } = buildQuickSearchPrompt(angle, options.topic, options.targetBatch);
 
   try {
     const res = await fetch(endpoint, {
