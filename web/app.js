@@ -95,6 +95,18 @@ const TE = (() => {
   }
   function runProgress(run) {
     const c = run.counts || {};
+    const snap = run.plan_snapshot || {};
+    if (snap.quick_collect) {
+      const mode = snap.stop_mode || "either";
+      const goal = mode === "cases" ? `目标 ${snap.max_cases || 5} 条`
+        : mode === "duration" ? `限时 ${snap.max_duration_seconds || 120} 秒`
+        : `目标 ${snap.max_cases || 5} 条 / 限时 ${snap.max_duration_seconds || 120} 秒`;
+      const elapsed = snap.started_ms ? Math.max(0, Math.round((Date.now() - Number(snap.started_ms)) / 1000)) : 0;
+      const counts = `新案例 ${c.new_cases || 0} · 合并 ${c.duplicates || 0} · 引用 ${c.discovered || 0} · 模型调用 ${c.llm_calls || 0} · 失败 ${c.errors || 0}`;
+      return ["queued", "running"].includes(run.status)
+        ? `模型全网快速采集中（${goal}${elapsed ? ` · 已耗时 ${elapsed} 秒` : ""}）：${counts}`
+        : `快速采集（${goal}）：${counts}`;
+    }
     const counts = `发现 ${c.discovered || 0} · 读取 ${c.fetched || 0} · 新案例 ${c.new_cases || 0} · 线索 ${c.leads || 0} · 失败 ${c.errors || 0}`;
     return ["queued", "running"].includes(run.status) ? `进行中（任务 #${String(run.id || "").slice(0, 8)}）：${counts}` : `本轮：${counts}`;
   }
@@ -476,7 +488,7 @@ if (typeof document !== "undefined") {
     const statsHtml = [["累计案例",stats.cases,"保留证据与来源"],["待复核",stats.statuses.pending || 0,"自动收集为候选案例"],["已复核",stats.statuses.verified || 0,"可用于确认后的分析"],["来源快照",stats.articles,"正文与采集时间可追溯"]].map(([title,n,desc]) => `<div class="stat">${e(title)}<strong>${n}</strong><span>${e(desc)}</span></div>`).join("");
     const categories = Object.entries(stats.categories).sort((a,b) => b[1]-a[1]);
     const max = Math.max(1,...categories.map(([,n]) => n));
-    return `<div class="stats">${statsHtml}</div><section class="panel intro"><h2>把真实错译，积累为可追溯的改进依据</h2><p>发现公开来源，收集双语错误与分析，沉淀用于 QA 规则、评测和模型优化的案例数据。</p><div class="actions"><button class="primary" data-action="new-plan" data-mode="ai">新建 AI 错译采集</button><button data-action="new-plan" data-mode="rules">新建免模型采集</button><button data-action="new-plan" data-mode="llm">新建 API 辅助采集</button><button class="primary" data-action="start-review">开始复核（${stats.statuses.pending || 0}）</button><button data-go="cases">浏览案例库</button><button data-go="settings">配置提取模型</button><button type="button" data-action="verify-health">数据与契约自检</button></div><div class="steps"><div><b>01 · 定义范围</b><span>语言对、地区、内容类型、来源与频率</span></div><div><b>02 · 收集证据</b><span>RSS / 搜索发现；规则、表格或 LLM 提取</span></div><div><b>03 · 复核与复用</b><span>研究 CSV / JSONL；核查清单与已复核训练集</span></div></div></section><div class="two-col"><section class="panel"><div class="panel-head"><h3>错误类型分布</h3><small>不含已否决案例</small></div><div class="panel-body">${categories.length ? categories.map(([k,n]) => `<div class="bar-row"><span>${e(state.boot.error_types[k] || k)}</span><span class="bar-track"><meter min="0" max="${max}" value="${n}">${n}</meter></span><b>${n}</b></div>`).join("") : empty("等待第一批案例","保存计划后，点击“立即采集”。")}</div></section><section class="panel"><div class="panel-head"><h3>采集动态</h3><button data-go="runs">全部记录</button></div><div class="panel-body"><p>${plans.filter(p => p.enabled).length} 个定时计划已开启 · ${plans.length} 个计划${stats.production_instances ? ` · ${stats.production_instances} 条生产脱敏记录` : ""}</p><p class="form-note">定时任务仅在本工具运行时执行；重启后只补一轮到期任务。</p>${runs.slice(0,3).map(r => `<div class="evidence"><div class="pill-line">${badge(r.status,runNames)}<b>${e(r.plan_name)}</b>${["queued","running"].includes(r.status) ? `<button class="danger" data-cancel="${e(r.id)}"${r.cancel_requested ? " disabled" : ""}>${r.cancel_requested ? "等待停止…" : "取消任务"}</button>` : ""}</div><span class="muted">${time(r.created)} · ${e(runProgress(r))}</span></div>`).join("") || `<p class="muted">暂未运行采集任务。</p>`}</div></section></div><div class="help-box"><strong>数据口径</strong>　来源未披露的工具、模型及翻译归属保留未知。来源分析引文、自动建议和人工分析分别标记。新闻报道日期不等同于错误发生日期；采集时间也不会代替发布日期。</div>`;
+    return `<div class="stats">${statsHtml}</div><section class="panel intro"><h2>把真实错译，积累为可追溯的改进依据</h2><p>发现公开来源，收集双语错误与分析，沉淀用于 QA 规则、评测和模型优化的案例数据。</p><div class="actions"><button type="button" class="primary" data-action="quick-collect">模型快速采集</button><button class="primary" data-action="new-plan" data-mode="ai">新建 AI 错译采集</button><button data-action="new-plan" data-mode="rules">新建免模型采集</button><button data-action="new-plan" data-mode="llm">新建 API 辅助采集</button><button class="primary" data-action="start-review">开始复核（${stats.statuses.pending || 0}）</button><button data-go="cases">浏览案例库</button><button data-go="settings">配置提取模型</button><button type="button" data-action="verify-health">数据与契约自检</button></div><div class="steps"><div><b>01 · 定义范围</b><span>语言对、地区、内容类型、来源与频率</span></div><div><b>02 · 收集证据</b><span>RSS / 搜索发现；规则、表格或 LLM 提取</span></div><div><b>03 · 复核与复用</b><span>研究 CSV / JSONL；核查清单与已复核训练集</span></div></div></section><div class="two-col"><section class="panel"><div class="panel-head"><h3>错误类型分布</h3><small>不含已否决案例</small></div><div class="panel-body">${categories.length ? categories.map(([k,n]) => `<div class="bar-row"><span>${e(state.boot.error_types[k] || k)}</span><span class="bar-track"><meter min="0" max="${max}" value="${n}">${n}</meter></span><b>${n}</b></div>`).join("") : empty("等待第一批案例","保存计划后，点击“立即采集”。")}</div></section><section class="panel"><div class="panel-head"><h3>采集动态</h3><button data-go="runs">全部记录</button></div><div class="panel-body"><p>${plans.filter(p => p.enabled).length} 个定时计划已开启 · ${plans.length} 个计划${stats.production_instances ? ` · ${stats.production_instances} 条生产脱敏记录` : ""}</p><p class="form-note">定时任务仅在本工具运行时执行；重启后只补一轮到期任务。</p>${runs.slice(0,3).map(r => `<div class="evidence"><div class="pill-line">${badge(r.status,runNames)}<b>${e(r.plan_name)}</b>${["queued","running"].includes(r.status) ? `<button class="danger" data-cancel="${e(r.id)}"${r.cancel_requested ? " disabled" : ""}>${r.cancel_requested ? "等待停止…" : "取消任务"}</button>` : ""}</div><span class="muted">${time(r.created)} · ${e(runProgress(r))}</span></div>`).join("") || `<p class="muted">暂未运行采集任务。</p>`}</div></section></div><div class="help-box"><strong>数据口径</strong>　来源未披露的工具、模型及翻译归属保留未知。来源分析引文、自动建议和人工分析分别标记。新闻报道日期不等同于错误发生日期；采集时间也不会代替发布日期。</div>`;
   }
   function renderProductionList() {
     if (!state.productionItems) return "";
@@ -533,7 +545,7 @@ if (typeof document !== "undefined") {
   }
   function renderPlans() {
     const plans = state.dashboard.plans, runs = state.dashboard.runs;
-    return `<div class="actions collection-actions"><button class="primary" data-action="new-plan" data-mode="ai">新建 AI 错译采集</button><button data-action="new-plan" data-mode="rules">新建免模型采集</button><button data-action="new-plan" data-mode="llm">新建 API 辅助采集</button></div><div class="help-box"><strong>AI 错译采集：</strong>预填中英检索词，关注 AI / MT / 人机混合；归属未知的候选保留待复核，不推断出错模型。可在计划中选择 API 辅助提取。<br><strong>免模型采集：</strong>公开 RSS / 网页 + 本地规则（含 HTML / Markdown 错误表格与标注字段），不调用大模型；未识别正文保留为线索。<br><strong>API 辅助提取：</strong>本地候选无效或不符合范围时，再调用已配置的大模型。两种方式均支持独立定时计划。<br>搜索不可用时，可先读取已验证（2026-09-29 实测可读）的加拿大语言门户专题正文；这是固定来源示例，未被规则识别的内容保留为线索。<div class="actions"><button data-action="new-plan" data-mode="source">用公开正文创建免模型计划</button></div><br>计划保存独立采集范围。开启定时后首次任务尽快执行，之后按间隔运行；关闭定时不会取消已经排队的任务。每轮保存设置快照，修改设置从新任务开始生效。</div><section class="panel">${plans.length ? plans.map(p => { const active = activeRun(runs, p.id); return `<article class="plan-card"><div class="top"><div class="pill-line"><h3>${e(p.name)}</h3>${badge(p.enabled ? "verified" : "pending",{verified:"定时已开启",pending:"仅手动运行"})}${p.use_llm ? `<span class="badge">API 辅助提取</span>` : `<span class="badge">免模型采集</span>`}${active ? badge(active.status,runNames) : ""}</div><div class="actions"><button data-plan="${p.id}">编辑</button><button data-clone-plan="${e(p.id)}">复制</button><button data-toggle-plan="${p.id}">${p.enabled ? "暂停定时" : "开启定时"}</button>${active ? `<button class="danger" data-cancel="${e(active.id)}"${active.cancel_requested ? " disabled" : ""}>${active.cancel_requested ? "等待停止…" : "取消任务"}</button><button class="primary" disabled>采集中…</button>` : `<button class="primary" data-run="${p.id}">立即采集</button>`}</div></div><p>${e(p.keywords.join("；") || "指定来源采集")} · ${e(p.language_pairs.join(" / ") || "所有语言对")} · ${e(p.regions.join(" / ") || "所有地区")}</p><div class="plan-meta"><span>频率：每 ${p.interval_minutes} 分钟</span><span>每轮：${p.max_pages} 网页 / ${p.max_cases} 案例 / ${p.use_llm ? p.max_llm_calls : 0} 次 LLM</span><span>来源：${p.feed_urls.length} 个 RSS + ${p.page_urls.length} 个网址</span><span>下次：${p.enabled ? time(p.next_run) : "—"}</span></div>${active ? `<p class="run-live">${e(runProgress(active))}</p>` : ""}${p.schedule_error ? `<p class="danger">${e(p.schedule_error)}</p>` : ""}</article>`; }).join("") : empty("创建第一份采集计划","选择上方采集方式，可搜索公开来源，也可直接填写 RSS 或已知网页网址。")}</section>`;
+    return `<div class="actions collection-actions"><button type="button" class="primary" data-action="quick-collect">模型快速采集</button><button class="primary" data-action="new-plan" data-mode="ai">新建 AI 错译采集</button><button data-action="new-plan" data-mode="rules">新建免模型采集</button><button data-action="new-plan" data-mode="llm">新建 API 辅助采集</button></div><div class="help-box"><strong>模型快速采集：</strong>无需填写关键词、RSS 或复杂范围，由当前模型自动全网搜索高价值真实错译案例并填充分析，只需设定运行时间或目标数量即可自动终止。<br><strong>AI 错译采集：</strong>预填中英检索词，关注 AI / MT / 人机混合；归属未知的候选保留待复核，不推断出错模型。可在计划中选择 API 辅助提取。<br><strong>免模型采集：</strong>公开 RSS / 网页 + 本地规则（含 HTML / Markdown 错误表格与标注字段），不调用大模型；未识别正文保留为线索。<br><strong>API 辅助提取：</strong>本地候选无效或不符合范围时，再调用已配置的大模型。两种方式均支持独立定时计划。<br>搜索不可用时，可先读取已验证（2026-09-29 实测可读）的加拿大语言门户专题正文；这是固定来源示例，未被规则识别的内容保留为线索。<div class="actions"><button data-action="new-plan" data-mode="source">用公开正文创建免模型计划</button></div><br>计划保存独立采集范围。开启定时后首次任务尽快执行，之后按间隔运行；关闭定时不会取消已经排队的任务。每轮保存设置快照，修改设置从新任务开始生效。</div><section class="panel">${plans.length ? plans.map(p => { const active = activeRun(runs, p.id); return `<article class="plan-card"><div class="top"><div class="pill-line"><h3>${e(p.name)}</h3>${badge(p.enabled ? "verified" : "pending",{verified:"定时已开启",pending:"仅手动运行"})}${p.use_llm ? `<span class="badge">API 辅助提取</span>` : `<span class="badge">免模型采集</span>`}${active ? badge(active.status,runNames) : ""}</div><div class="actions"><button data-plan="${p.id}">编辑</button><button data-clone-plan="${e(p.id)}">复制</button><button data-toggle-plan="${p.id}">${p.enabled ? "暂停定时" : "开启定时"}</button>${active ? `<button class="danger" data-cancel="${e(active.id)}"${active.cancel_requested ? " disabled" : ""}>${active.cancel_requested ? "等待停止…" : "取消任务"}</button><button class="primary" disabled>采集中…</button>` : `<button class="primary" data-run="${p.id}">立即采集</button>`}</div></div><p>${e(p.keywords.join("；") || "指定来源采集")} · ${e(p.language_pairs.join(" / ") || "所有语言对")} · ${e(p.regions.join(" / ") || "所有地区")}</p><div class="plan-meta"><span>频率：每 ${p.interval_minutes} 分钟</span><span>每轮：${p.max_pages} 网页 / ${p.max_cases} 案例 / ${p.use_llm ? p.max_llm_calls : 0} 次 LLM</span><span>来源：${p.feed_urls.length} 个 RSS + ${p.page_urls.length} 个网址</span><span>下次：${p.enabled ? time(p.next_run) : "—"}</span></div>${active ? `<p class="run-live">${e(runProgress(active))}</p>` : ""}${p.schedule_error ? `<p class="danger">${e(p.schedule_error)}</p>` : ""}</article>`; }).join("") : empty("创建第一份采集计划","选择上方采集方式，可搜索公开来源，也可直接填写 RSS 或已知网页网址。")}</section>`;
   }
   function sourceHelp(run) {
     if (!["queued", "running"].includes(run.status) && run.counts.leads && !run.counts.new_cases && !run.counts.duplicates) {
@@ -551,7 +563,7 @@ if (typeof document !== "undefined") {
   }
   function renderRuns() {
     const runs = state.dashboard.runs;
-    return `<div class="help-box">显示最近 50 次任务。单线程采集，重复案例合并来源证据。取消会在当前网络请求返回后停止；已保存结果保留。模型超时不会自动重试。计数中的“新案例 · 合并”“线索”可点击查看本轮对应记录。</div><section class="panel">${runs.length ? runs.map(r => { const live = ["queued","running"].includes(r.status), errors = r.errors || [], shown = (r.events || []).length, logLabel = r.events_total > shown ? `查看运行日志与设置快照（最近 ${shown} 条，共 ${r.events_total} 条）` : "查看运行日志与设置快照"; return `<article class="run-card"><div class="top"><div class="pill-line">${badge(r.status,runNames)}<h3>${e(r.plan_name)}</h3><small>${r.automatic ? "定时" : "手动"} · ${time(r.created)}</small></div>${live ? `<button class="danger" data-cancel="${e(r.id)}"${r.cancel_requested ? " disabled" : ""}>${r.cancel_requested ? "等待停止…" : "取消任务"}</button>` : ""}</div>${live ? `<p class="run-live">${e(runProgress(r))}</p>` : ""}<div class="run-counts"><span>发现 <b>${r.counts.discovered || 0}</b></span><span>读取 <b>${r.counts.fetched || 0}</b></span><button type="button" class="count-link" data-run-cases="${e(r.id)}" title="查看本轮涉及的案例">新案例 <b>${r.counts.new_cases || 0}</b> · 合并 <b>${r.counts.duplicates || 0}</b></button><button type="button" class="count-link" data-run-articles="${e(r.id)}" title="查看本轮来源与线索">线索 <b>${r.counts.leads || 0}</b></button><span>跳过 <b>${r.counts.skipped || 0}</b></span><span>失败 <b>${r.counts.errors || 0}</b></span><span>LLM <b>${r.counts.llm_calls || 0}</b></span></div>${errors.length ? `<details><summary>任务错误详情（${errors.length}）</summary><ul class="compact">${errors.map(err => `<li>${e(err.message)}${err.url ? `　${link(err.url)}` : ""}</li>`).join("")}</ul></details>` : ""}${sourceHelp(r)}<details><summary>${logLabel}</summary><p class="form-note">开始：${time(r.started)}　结束：${time(r.finished)}　采集方式：${r.plan_snapshot?.use_llm ? "API 辅助提取" : "免模型采集"}　提取模型：${e(r.extractor_model || "未使用")}</p><details><summary>任务创建时的采集设置</summary><pre class="source-text">${e(JSON.stringify(r.plan_snapshot,null,2))}</pre></details>${[...r.events].reverse().map(event => `<div class="event"><time>${time(event.time)}</time><div>${e(event.message)}${event.url ? `<div class="cell-meta">${link(event.url)}</div>` : ""}</div></div>`).join("") || '<p class="form-note">任务尚未开始。</p>'}</details></article>`; }).join("") : empty("暂无运行记录","从采集计划中点击“立即采集”，或开启定时。")}</section>`;
+    return `<div class="help-box">显示最近 50 次任务。单线程采集，重复案例合并来源证据。取消会在当前网络请求返回后停止；已保存结果保留。模型超时不会自动重试。计数中的“新案例 · 合并”“线索”可点击查看本轮对应记录。</div><section class="panel">${runs.length ? runs.map(r => { const live = ["queued","running"].includes(r.status), errors = r.errors || [], shown = (r.events || []).length, logLabel = r.events_total > shown ? `查看运行日志与设置快照（最近 ${shown} 条，共 ${r.events_total} 条）` : "查看运行日志与设置快照"; const modeText = r.plan_snapshot?.quick_collect ? "当前模型快速联网采集" : r.plan_snapshot?.use_llm ? "API 辅助提取" : "免模型采集"; return `<article class="run-card"><div class="top"><div class="pill-line">${badge(r.status,runNames)}<h3>${e(r.plan_name)}</h3><small>${r.automatic ? "定时" : "手动"} · ${time(r.created)}</small></div>${live ? `<button class="danger" data-cancel="${e(r.id)}"${r.cancel_requested ? " disabled" : ""}>${r.cancel_requested ? "等待停止…" : "取消任务"}</button>` : ""}</div>${live ? `<p class="run-live">${e(runProgress(r))}</p>` : ""}<div class="run-counts"><span>发现 <b>${r.counts.discovered || 0}</b></span><span>读取 <b>${r.counts.fetched || 0}</b></span><button type="button" class="count-link" data-run-cases="${e(r.id)}" title="查看本轮涉及的案例">新案例 <b>${r.counts.new_cases || 0}</b> · 合并 <b>${r.counts.duplicates || 0}</b></button><button type="button" class="count-link" data-run-articles="${e(r.id)}" title="查看本轮来源与线索">线索 <b>${r.counts.leads || 0}</b></button><span>跳过 <b>${r.counts.skipped || 0}</b></span><span>失败 <b>${r.counts.errors || 0}</b></span><span>LLM <b>${r.counts.llm_calls || 0}</b></span></div>${errors.length ? `<details><summary>任务错误详情（${errors.length}）</summary><ul class="compact">${errors.map(err => `<li>${e(err.message)}${err.url ? `　${link(err.url)}` : ""}</li>`).join("")}</ul></details>` : ""}${sourceHelp(r)}<details><summary>${logLabel}</summary><p class="form-note">开始：${time(r.started)}　结束：${time(r.finished)}　采集方式：${modeText}　提取模型：${e(r.extractor_model || "未使用")}</p><details><summary>任务创建时的采集设置</summary><pre class="source-text">${e(JSON.stringify(r.plan_snapshot,null,2))}</pre></details>${[...r.events].reverse().map(event => `<div class="event"><time>${time(event.time)}</time><div>${e(event.message)}${event.url ? `<div class="cell-meta">${link(event.url)}</div>` : ""}</div></div>`).join("") || '<p class="form-note">任务尚未开始。</p>'}</details></article>`; }).join("") : empty("暂无运行记录","从采集计划中点击“立即采集”，或开启定时。")}</section>`;
   }
   function renderSettings() {
     return `<div class="actions"><button type="button" class="primary" data-action="connect-api">＋ 快速添加 API</button></div>` + renderModelForm();
@@ -573,6 +585,51 @@ if (typeof document !== "undefined") {
     state.queue = null; state.activeCase = null;
     $("#editor-title").textContent = identifier ? "编辑采集计划" : cloneFrom ? "复制采集计划" : "新建采集计划";
     $("#editor-body").innerHTML = `<form id="plan-form" data-id="${e(identifier || "")}"><fieldset class="form-section"><legend>采集方式</legend>${select("use_llm","选择采集方式",{false:"免模型采集（不调用大模型 API）",true:"大模型 API 辅助提取"},String(Boolean(p.use_llm)),null)}<p class="form-note">免模型：从公开 RSS / 网页自动发现线索，以结构化数据、HTML / Markdown 错误表格和明确的原文 / 错译 / 原因标签提取案例。API 辅助：本地规则未找到证据有效且符合范围的案例时，再调用提取模型。两者都保留正文证据，案例均需人工复核。GDELT 与社区/学术公开接口均无需大模型 API 密钥。</p></fieldset><fieldset class="form-section"><legend>基本设置与频率</legend><div class="form-grid">${input("name","计划名称",p.name,"text",'required maxlength="120"')}${input("interval_minutes","采集间隔（分钟，1440 = 每天）",p.interval_minutes,"number",'min="15" max="525600" required')}<div class="full">${check("enabled","开启定时采集（保存后首轮尽快执行）",p.enabled)}</div></div></fieldset><fieldset class="form-section"><legend>发现来源</legend><div class="form-grid">${select("search","免费公开搜索入口",{github_issues:"GitHub Issues / PR 公开搜索（推荐 · i18n/错译高密度）",hn_algolia:"Hacker News Algolia 公开搜索",stackexchange:"StackExchange 公开问答搜索",arxiv_api:"arXiv 论文 Atom 公开接口",gdelt:"GDELT 免费新闻索引（无需密钥）",bing_news:"Bing 新闻 RSS（可能返回 HTML）",google_news_rss:"Google 新闻 RSS（当前受 robots 限制）",bing_web:"Bing 网页 RSS（当前受 robots 限制）",none:"仅使用指定 RSS / 网址"},p.search,null)}${input("search_market","搜索市场（不等于案例地区）",p.search_market,"text",'required placeholder="zh-CN / en-US / ja-JP"')}${textarea("keywords","搜索关键词（每行一组查询，最多 12 组）",p.keywords.join("\n"),3)}${textarea("exclude_keywords","排除正文关键词（每行一个）",p.exclude_keywords.join("\n"),3)}${textarea("feed_urls","RSS / Atom 网址（每行一个）",p.feed_urls.join("\n"),3,'placeholder="https://example.com/feed.xml"')}${textarea("page_urls","指定网页 / 结构化 JSON 网址（每行一个）",p.page_urls.join("\n"),3,'placeholder="https://example.com/article"')}${textarea("include_domains","仅限来源域名（留空不限，每行一个）",p.include_domains.join("\n"),2,'placeholder="example.com"')}${textarea("exclude_domains","排除来源域名（含其子域名）",p.exclude_domains.join("\n"),2)}</div><p class="form-note">候选网址在抓取正文前会按错译信号词与高密度社区域名预筛排序；指定网页网址始终优先。社区/论文接口（GitHub / HN / StackExchange / arXiv）不会回退到泛新闻 RSS。来源必须公开可读，严格遵守 robots.txt，支持 HTML / 纯文本 / JSON 与受控公开 PDF（限 3 MiB 内）；截图 OCR 请在「知识整理 → 系统分析」使用本地 OCR 入口。</p></fieldset><fieldset class="form-section"><legend>语言、地区与内容范围</legend><div class="form-grid">${textarea("language_pairs","语言对（每行一对；留空不限）",p.language_pairs.join("\n"),2,'placeholder="en>zh\nzh>ja"')}${textarea("regions","案例地区（每行一个；留空不限）",p.regions.join("\n"),2,'placeholder="中国\n日本"')}<div class="full"><label>内容类型（不选 = 不限）</label>${checks("content_types",state.boot.content_types,p.content_types)}</div><div class="full"><label>翻译归属（不选 = 不限）</label>${checks("origins",state.boot.origins,p.origins)}</div><div class="full">${check("include_unknown_scope","允许语言 / 地区 / 内容 / 归属未知的候选进入，供后续复核",p.include_unknown_scope)}</div></div></fieldset><fieldset class="form-section"><legend>时间范围（来源发布日期，含起止当天）</legend><div class="form-grid"><div class="full thirds">${input("start_date","起始日期",p.start_date || "","date")}${input("end_date","结束日期",p.end_date || "","date")}${input("lookback_days","滚动最近 N 天（0 = 不限制）",p.lookback_days,"number",'min="0" max="36500" required')}</div><div class="full">${check("include_unknown_date","日期未知的网页也允许进入",p.include_unknown_date)}</div></div><p class="form-note">同时设置固定日期和滚动窗口时取交集。优先用正文发布日期，其次用 RSS 日期；不用采集时间补填。地区及内容设置既辅助搜索，也在案例提取后筛选。</p></fieldset><fieldset class="form-section"><legend>采集预算与提取</legend><div class="form-grid"><div class="full thirds">${input("max_pages","每轮最多读取网页",p.max_pages,"number",'min="1" max="200" required')}${input("max_cases","每轮最多接收案例（含重复）",p.max_cases,"number",'min="1" max="1000" required')}${input("request_delay","请求间隔（秒）",p.request_delay,"number",'min="1" max="60" step="0.5" required')}</div>${input("max_llm_calls","每轮最多 LLM 调用（仅 API 辅助生效）",p.max_llm_calls,"number",'min="0" max="200" required')}<div class="full">${check("revisit","重新处理已访问网页（可补充旧线索，可能再次调用模型）",p.revisit)}</div></div><p class="form-note">先校验结构化 / 标注规则候选；无证据有效且符合范围的案例时调用 LLM。启用定时和 LLM 后，会在预算范围内自动请求你配置的模型。普通网页最多发送前 48,000 字符，每次请求不自动重试。</p></fieldset><div class="form-footer"><button type="button" data-close="editor">取消</button><button type="submit">保存计划</button><button class="primary" type="submit" name="save-run" value="yes">保存并立即采集</button></div></form>`;
+    $("#editor").showModal();
+  }
+  function updateQuickCollectFields(form) {
+    if (!form) return;
+    const mode = form.querySelector('[name="stop_mode"]')?.value || "either";
+    const casesWrap = form.querySelector('[data-quick-group="cases"]');
+    const durationWrap = form.querySelector('[data-quick-group="duration"]');
+    const casesInput = form.querySelector('[name="max_cases"]');
+    const durationInput = form.querySelector('[name="max_duration_minutes"]');
+    if (casesWrap) casesWrap.hidden = mode === "duration";
+    if (durationWrap) durationWrap.hidden = mode === "cases";
+    if (casesInput) casesInput.disabled = mode === "duration";
+    if (durationInput) durationInput.disabled = mode === "cases";
+  }
+  function openQuickCollect() {
+    if (!discardDraft("editor")) return;
+    detailSerial++;
+    if (typeof TEKnowledge !== "undefined") TEKnowledge.cancelDetails();
+    state.queue = null; state.activeCase = null;
+    const s = state.boot?.settings || {};
+    const modelLabel = s.quick_collect_label || s.model || "gemini-helium（内置模型 · 联网全网搜索）";
+    const ready = s.quick_collect_ready !== false;
+    $("#editor-title").textContent = "模型快速采集";
+    $("#editor-body").innerHTML = `<form id="quick-collect-form">
+      <div class="help-box">
+        <div class="pill-line"><strong>当前采集模型：</strong><span>${e(modelLabel)}</span>${ready ? '<span class="badge verified">就绪</span>' : '<span class="badge pending">待配置密钥</span>'}</div>
+        <p class="form-note">无需填写关键词、网址或复杂规则。由当前模型自动全网搜索高价值真实错译案例，自动填充双语原文、错误分析、预防建议与来源引用；所有自动入库案例保持待复核状态，达到下方自动终止条件即刻停止。</p>
+        ${ready ? "" : '<div class="actions"><span class="muted">当前环境尚未配置 GEMINI_API_KEY（可在环境 Secrets 配置，或使用自定义提取模型）。</span><button type="button" data-action="quick-goto-settings">前往配置提取模型</button></div>'}
+      </div>
+      <h3>自动终止条件</h3>
+      <div class="form-grid section-gap">
+        <div class="full">${select("stop_mode","停止方式",{either:"数量或时间先到即自动停止（推荐）",cases:"仅按目标采集数量停止",duration:"仅按最长运行时间停止"},"either",null)}</div>
+        <div class="full" data-quick-group="cases">
+          ${input("max_cases","目标采集数量（条，1–100）","5","number",'min="1" max="100" step="1" required')}
+          <div class="actions section-gap"><span class="muted">快捷选择：</span><button type="button" data-quick-cases="3">3 条</button><button type="button" data-quick-cases="5">5 条</button><button type="button" data-quick-cases="10">10 条</button><button type="button" data-quick-cases="20">20 条</button></div>
+        </div>
+        <div class="full" data-quick-group="duration">
+          ${input("max_duration_minutes","最长运行时间（分钟，0.5–30）","2","number",'min="0.5" max="30" step="0.5" required')}
+          <div class="actions section-gap"><span class="muted">快捷选择：</span><button type="button" data-quick-minutes="1">1 分钟</button><button type="button" data-quick-minutes="2">2 分钟</button><button type="button" data-quick-minutes="5">5 分钟</button><button type="button" data-quick-minutes="10">10 分钟</button></div>
+        </div>
+        <div class="full">${input("topic","探索方向偏好（选填，留空则由模型全网自由探索）","","text",'maxlength="120" placeholder="可留空；例如：医疗、软件 i18n、日译中、LLM 幻觉"')}</div>
+      </div>
+      <div class="form-footer"><button type="button" data-close="editor">取消</button><button type="submit" class="primary">开始模型快速采集</button></div>
+    </form>`;
+    updateQuickCollectFields($("#quick-collect-form"));
     $("#editor").showModal();
   }
   function caseFields(c={}) {
@@ -673,6 +730,7 @@ if (typeof document !== "undefined") {
       {label:"跳转：05 运行记录", hint:"实时进度、错误明细与日志回跳", view:"runs"},
       {label:"跳转：06 提取模型", hint:"API 设置与单次连通性探针测试", view:"settings"},
       {label:"跳转：07 知识整理", hint:"研究活库、分类规则与核查清单导出", view:"knowledge"},
+      {label:"操作：当前模型快速全网采集", hint:"免填复杂规则，按时长或数量自动终止", action:"quick-collect"},
       {label:"操作：开始连续复核待办案例", hint:"进入待复核队列", action:"start-review"},
       {label:"操作：新建 AI 错译采集计划", hint:"预填 AI / MT 中英检索词", action:"new-ai-plan"},
       {label:"操作：运行数据库与契约只读自检", hint:"SQLite 完整性与规则支持核验", action:"verify-health"},
@@ -728,7 +786,8 @@ if (typeof document !== "undefined") {
       }
       if (button.dataset.jumpAction) {
         $("#quick-jump")?.close();
-        if (button.dataset.jumpAction === "start-review") await startReview();
+        if (button.dataset.jumpAction === "quick-collect") openQuickCollect();
+        else if (button.dataset.jumpAction === "start-review") await startReview();
         else if (button.dataset.jumpAction === "new-ai-plan") openPlan(undefined, "ai");
         else if (button.dataset.jumpAction === "verify-health") {
           const checkResult = await api("/api/health/verify");
@@ -751,6 +810,19 @@ if (typeof document !== "undefined") {
       }
       else if (button.dataset.view || button.dataset.go) { if (discardFilterDraft()) await navigate(button.dataset.view || button.dataset.go); }
       else if (button.id === "refresh") { if (discardFilterDraft()) { if (typeof TEKnowledge !== "undefined") TEKnowledge.invalidate(); await refresh(); } }
+      else if (button.id === "quick-collect" || button.dataset.action === "quick-collect") openQuickCollect();
+      else if (button.dataset.action === "quick-goto-settings") {
+        $("#editor").close();
+        await navigate("settings");
+      }
+      else if (button.dataset.quickCases) {
+        const inp = $('#quick-collect-form [name="max_cases"]');
+        if (inp) inp.value = button.dataset.quickCases;
+      }
+      else if (button.dataset.quickMinutes) {
+        const inp = $('#quick-collect-form [name="max_duration_minutes"]');
+        if (inp) inp.value = button.dataset.quickMinutes;
+      }
       else if (button.id === "new-plan" || button.dataset.action === "new-plan") openPlan(undefined,button.dataset.mode);
       else if (button.dataset.plan) openPlan(button.dataset.plan);
       else if (button.dataset.clonePlan) {
@@ -949,7 +1021,22 @@ if (typeof document !== "undefined") {
     await submitting(form,async () => {
       if (typeof TEKnowledge !== "undefined" && await TEKnowledge.handleSubmit(form, knowledgeContext)) return;
       const data = new FormData(form);
-      if (form.id === "plan-form") {
+      if (form.id === "quick-collect-form") {
+        const stopMode = String(data.get("stop_mode") || "either");
+        const maxCases = Math.max(1, Math.min(100, Math.round(Number(data.get("max_cases") || 5))));
+        const maxDurationSeconds = Math.max(15, Math.min(1800, Math.round(Number(data.get("max_duration_minutes") || 2) * 60)));
+        const topic = String(data.get("topic") || "").trim();
+        await api("/api/quick-collect", "POST", {
+          stop_mode: stopMode,
+          max_cases: maxCases,
+          max_duration_seconds: maxDurationSeconds,
+          topic,
+        });
+        state.editorDirty = false;
+        $("#editor").close();
+        notice("模型快速采集已启动，达到设定条件后将自动终止。");
+        if (discardFilterDraft()) await navigate("runs");
+      } else if (form.id === "plan-form") {
         const id = form.dataset.id, run = event.submitter?.name === "save-run";
         const tracked = knowledgeContext.trackEditor(form);
         const saved = await api(id ? `/api/plans/${id}` : "/api/plans",id ? "PUT" : "POST",planPayload(form));
@@ -1082,6 +1169,10 @@ if (typeof document !== "undefined") {
     }
     const form = target.closest?.("form");
     if (!form) return;
+    if (form.id === "quick-collect-form") {
+      if (target.name === "stop_mode") updateQuickCollectFields(form);
+      return;
+    }
     if (form.id === "model-settings" && form.isConnected !== false) {
       state.settingsDirty = true;
       form.dataset.editRevision = String(++settingsRevision);

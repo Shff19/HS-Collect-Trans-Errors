@@ -1,0 +1,6 @@
+{
+  "name": "Translation Errors",
+  "description": "互联网翻译错误案例库与知识整理工作台：采集、复核、分析双语翻译错误案例、规则工程化与离线回测。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
