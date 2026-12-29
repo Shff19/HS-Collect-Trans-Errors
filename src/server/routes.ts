@@ -211,11 +211,57 @@ function buildKnowledgeRulesCsv(rows: KnowledgeRule[]): string {
   );
 }
 
+// Keep all cases connected by source text or document in the same partition.
+// One held-out case reserves its entire connected component for evaluation.
+export function partitionCases<T extends Pick<CaseRecord, "source_text" | "source_url" | "holdout" | "evidence">>(rows: T[]) {
+  const byKey = new Map<string, number>();
+  const parent = rows.map((_, i) => i);
+  function find(i: number): number {
+    while (parent[i] !== i) {
+      parent[i] = parent[parent[i]];
+      i = parent[i];
+    }
+    return i;
+  }
+  rows.forEach((row, i) => {
+    function link(kind: string, value: string) {
+      if (!value) return;
+      const key = `${kind}:${value}`;
+      const prior = byKey.get(key);
+      if (prior === undefined) byKey.set(key, i);
+      else parent[find(i)] = find(prior);
+    }
+    link("text", normalized(row.source_text));
+    link("url", row.source_url);
+    for (const ev of row.evidence) {
+      link("url", ev.url);
+      link("article", ev.article_id);
+      link("content", ev.content_hash);
+    }
+  });
+  const held = new Set(rows.flatMap((row, i) => row.holdout ? [find(i)] : []));
+  const trainRows: T[] = [], testRows: T[] = [];
+  rows.forEach((row, i) => (held.has(find(i)) ? testRows : trainRows).push(row));
+  return { trainRows, testRows };
+}
+
 export function createApp(webDir: string) {
   const app = express();
   const store = new MemoryStore();
   const sessionToken = crypto.randomBytes(24).toString("base64url");
 
+  app.use((req, res, next) => {
+    const host = req.headers.host || "";
+    const origin = req.headers.origin;
+    if (!/^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i.test(host) ||
+        (origin && origin !== `http://${host}`) || req.header("Sec-Fetch-Site") === "cross-site") {
+      return res.status(403).json({ detail: "仅允许本机同源访问。" });
+    }
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Frame-Options", "DENY");
+    next();
+  });
   app.use(express.json({ limit: "30mb" }));
 
   // Lightweight session token guard for mutating API routes
@@ -242,6 +288,7 @@ export function createApp(webDir: string) {
   app.get("/api/bootstrap", (_req, res) => {
     res.json({
       token: sessionToken,
+      storage: "memory",
       version: VERSION,
       content_types: CONTENT_TYPES,
       error_types: ERROR_TYPES,
@@ -302,14 +349,20 @@ export function createApp(webDir: string) {
     const baseUrl = String(body.base_url || store.settings.base_url).trim().replace(/\/+$/, "");
     try {
       const parsed = new URL(baseUrl);
-      const isLocal = ["localhost", "127.0.0.1", "::1"].includes(parsed.hostname);
-      if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLocal)) {
+      const isLocal = ["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname);
+      if (parsed.username || parsed.password || parsed.search || parsed.hash ||
+          (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLocal))) {
         throw new Error();
       }
     } catch {
       throw new HttpError(400, "模型地址需为 HTTPS，或本机 HTTP 服务的 API 基础地址。");
     }
 
+    if (new URL(baseUrl).origin !== new URL(store.settings.base_url).origin && !body.api_key &&
+        ((store.settings.secret && !body.clear_key) ||
+         (store.settings.key_env && body.key_env === store.settings.key_env && process.env[store.settings.key_env]))) {
+      throw new HttpError(400, "更换接口主机时请重新填写密钥，或清除原密钥和环境变量名。");
+    }
     store.settings.base_url = baseUrl;
     store.settings.model = String(body.model || "").trim().slice(0, 200);
     store.settings.key_env = String(body.key_env || "").trim().slice(0, 100);
@@ -326,7 +379,7 @@ export function createApp(webDir: string) {
   app.post("/api/settings/models", (req, res) => {
     const body = req.body || {};
     if (!body.base_url) throw new HttpError(400, "请先填写 API 地址。");
-    res.json({ ok: true, models: [] });
+    throw new HttpError(400, "临时演示不提供真实模型目录。请手填模型 ID 或使用 SQLite 工作台。");
   });
 
   app.post("/api/settings/test", (req, res) => {
@@ -339,11 +392,7 @@ export function createApp(webDir: string) {
     if (!key) {
       throw new HttpError(400, "未检测到可用的 API Key 或环境变量密钥，请在服务端环境变量中配置后再测试。");
     }
-    res.json({
-      ok: true,
-      grounded: true,
-      message: `配置格式校验通过（模型：${model}）。请确保对应环境变量密钥在运行环境中有效。`,
-    });
+    throw new HttpError(400, "临时演示只检查配置格式，未验证生成能力。请在 SQLite 工作台中测试。");
   });
 
   // --- Cases & Articles ---
@@ -835,8 +884,12 @@ export function createApp(webDir: string) {
         normalized(c.corrected_text) !== normalized(c.translated_text),
     );
 
+    // Filters must not remove an intermediate link to a reserved case.
+    const reserved = new Set(partitionCases([...store.cases.values()]).testRows.map((c) => c.id));
+    const trainRows = eligible.filter((c) => !reserved.has(c.id));
+    const testRows = eligible.filter((c) => reserved.has(c.id));
     if (kind === "dpo") {
-      const lines = eligible.map((c) =>
+      const lines = trainRows.map((c) =>
         JSON.stringify({
           id: c.id,
           pair: `${c.source_lang}>${c.target_lang}`,
@@ -849,16 +902,16 @@ export function createApp(webDir: string) {
       return res.type("application/x-ndjson").send(lines.join("\n") + (lines.length ? "\n" : ""));
     }
 
-    const trainRows = eligible.filter((c) => !c.holdout);
-    const testRows = eligible.filter((c) => c.holdout);
     const manifest = {
       version: VERSION,
+      storage: "memory",
+      demo: true,
       selected_total: selected.length,
       eligible_total: eligible.length,
       excluded_total: selected.length - eligible.length,
       train_count: trainRows.length,
       test_count: testRows.length,
-      honesty: "仅导出已复核、语言对已知且正确译文与错译不同的非生产案例。",
+      honesty: "临时演示含示例数据，仅供检查导出格式。关联同源文档或重复原文的案例随留出项进入测试集。",
     };
     const zipBuffer = buildZip([
       { name: "manifest.json", content: JSON.stringify(manifest, null, 2) + "\n" },
@@ -888,8 +941,7 @@ export function createApp(webDir: string) {
     if (err instanceof HttpError) {
       return res.status(err.status).json({ detail: err.message });
     }
-    const message = err instanceof Error ? err.message : "请求处理失败。";
-    return res.status(400).json({ detail: message });
+    return res.status(400).json({ detail: "请求处理失败，请检查输入格式和文件大小。" });
   });
 
   return app;

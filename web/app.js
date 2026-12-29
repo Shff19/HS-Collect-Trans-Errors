@@ -101,10 +101,11 @@ const TE = (() => {
       const goal = mode === "cases" ? `目标 ${snap.max_cases || 5} 条`
         : mode === "duration" ? `限时 ${snap.max_duration_seconds || 120} 秒`
         : `目标 ${snap.max_cases || 5} 条 / 限时 ${snap.max_duration_seconds || 120} 秒`;
-      const elapsed = snap.started_ms ? Math.max(0, Math.round((Date.now() - Number(snap.started_ms)) / 1000)) : 0;
+      const started = Number(snap.started_ms) || Date.parse(run.started);
+      const elapsed = started ? Math.max(0, Math.round((Date.now() - started) / 1000)) : 0;
       const counts = `新案例 ${c.new_cases || 0} · 合并 ${c.duplicates || 0} · 引用 ${c.discovered || 0} · 模型调用 ${c.llm_calls || 0} · 失败 ${c.errors || 0}`;
       return ["queued", "running"].includes(run.status)
-        ? `模型全网快速采集中（${goal}${elapsed ? ` · 已耗时 ${elapsed} 秒` : ""}）：${counts}`
+        ? `${run.status === "queued" ? "快速采集排队中" : "模型快速采集中"}（${goal}${elapsed ? ` · 已耗时 ${elapsed} 秒` : ""}）：${counts}`
         : `快速采集（${goal}）：${counts}`;
     }
     const counts = `发现 ${c.discovered || 0} · 读取 ${c.fetched || 0} · 新案例 ${c.new_cases || 0} · 线索 ${c.leads || 0} · 失败 ${c.errors || 0}`;
@@ -389,7 +390,9 @@ if (typeof document !== "undefined") {
         if (serial !== state.serial) return;
         state.boot = boot;
         notice("");
-        $("#version").textContent = "v" + boot.version + " · 数据保存在本机";
+        const demo = boot.storage === "memory";
+        $("#version").textContent = `v${boot.version} · ${demo ? "临时演示，重启清空" : "本机 SQLite"}`;
+        $("#demo-warning").hidden = !demo;
       }
       const dashboard = await read(view === "runs" ? "/api/dashboard" : "/api/dashboard?logs=0");
       if (serial !== state.serial) return;
@@ -437,7 +440,7 @@ if (typeof document !== "undefined") {
         state.boot.settings = settings; html = renderSettings();
       } else if (view === "plans") html = renderPlans();
       else if (view === "runs") html = renderRuns();
-      else html = renderOverview();
+      else html = renderOverview() + (state.boot.storage === "sqlite" ? sourceOutcomesPanel() : "");
       if (serial !== state.serial) return;
       // A background poll that would produce identical markup leaves the DOM alone,
       // so scroll position and focus survive the 7-second tick.
@@ -482,6 +485,27 @@ if (typeof document !== "undefined") {
     state.view = view; $("#page-title").textContent = viewNames[view];
     document.querySelectorAll("[data-view]").forEach(button => button.classList.toggle("active",button.dataset.view === view));
     await refresh();
+  }
+  function sourceOutcomesPanel() {
+    return `<section class="panel"><div class="panel-head"><h3>来源复核转化</h3>
+      <button type="button" data-action="source-outcomes" aria-controls="source-outcomes">统计来源</button></div>
+      <div id="source-outcomes" class="panel-body" aria-live="polite">按网站统计已读取正文、形成案例、通过复核的网页数。仅在点击时计算。</div></section>`;
+  }
+  async function showSourceOutcomes() {
+    const target = $("#source-outcomes");
+    const result = await api("/api/analytics/sources");
+    if (target !== $("#source-outcomes")) return;
+    if (!result.items.length) {
+      target.textContent = "尚未读取公开网页正文。采集后可在这里比较各网站的复核转化率。";
+      return;
+    }
+    const rows = result.items.map(row => `<tr><th scope="row">${e(row.host)}</th>
+      <td>${row.pages}</td><td>${row.with_cases}</td><td>${row.verified}</td>
+      <td>${(100 * row.verified / row.pages).toFixed(1)}%</td></tr>`).join("");
+    target.innerHTML = `<div class="table-wrap"><table><thead><tr><th>来源网站</th><th>读取正文</th>
+      <th>形成案例</th><th>通过复核</th><th>转化率</th></tr></thead><tbody>${rows}</tbody></table></div>
+      <p class="form-note">共 ${result.total} 个网站，按读取量展示前 20 个。相同网址多次读取只算一页。
+      转化率 = 至少一条案例通过复核的网页数 ÷ 读取正文的网页数。合并案例的每个证据网址均计入。复核后可重新统计。</p>`;
   }
   function renderOverview() {
     const {stats, plans, runs} = state.dashboard;
@@ -545,7 +569,11 @@ if (typeof document !== "undefined") {
   }
   function renderPlans() {
     const plans = state.dashboard.plans, runs = state.dashboard.runs;
-    return `<div class="actions collection-actions"><button type="button" class="primary" data-action="quick-collect">模型快速采集</button><button class="primary" data-action="new-plan" data-mode="ai">新建 AI 错译采集</button><button data-action="new-plan" data-mode="rules">新建免模型采集</button><button data-action="new-plan" data-mode="llm">新建 API 辅助采集</button></div><div class="help-box"><strong>模型快速采集：</strong>无需填写关键词、RSS 或复杂范围，由当前模型自动全网搜索高价值真实错译案例并填充分析，只需设定运行时间或目标数量即可自动终止。<br><strong>AI 错译采集：</strong>预填中英检索词，关注 AI / MT / 人机混合；归属未知的候选保留待复核，不推断出错模型。可在计划中选择 API 辅助提取。<br><strong>免模型采集：</strong>公开 RSS / 网页 + 本地规则（含 HTML / Markdown 错误表格与标注字段），不调用大模型；未识别正文保留为线索。<br><strong>API 辅助提取：</strong>本地候选无效或不符合范围时，再调用已配置的大模型。两种方式均支持独立定时计划。<br>搜索不可用时，可先读取已验证（2026-09-29 实测可读）的加拿大语言门户专题正文；这是固定来源示例，未被规则识别的内容保留为线索。<div class="actions"><button data-action="new-plan" data-mode="source">用公开正文创建免模型计划</button></div><br>计划保存独立采集范围。开启定时后首次任务尽快执行，之后按间隔运行；关闭定时不会取消已经排队的任务。每轮保存设置快照，修改设置从新任务开始生效。</div><section class="panel">${plans.length ? plans.map(p => { const active = activeRun(runs, p.id); return `<article class="plan-card"><div class="top"><div class="pill-line"><h3>${e(p.name)}</h3>${badge(p.enabled ? "verified" : "pending",{verified:"定时已开启",pending:"仅手动运行"})}${p.use_llm ? `<span class="badge">API 辅助提取</span>` : `<span class="badge">免模型采集</span>`}${active ? badge(active.status,runNames) : ""}</div><div class="actions"><button data-plan="${p.id}">编辑</button><button data-clone-plan="${e(p.id)}">复制</button><button data-toggle-plan="${p.id}">${p.enabled ? "暂停定时" : "开启定时"}</button>${active ? `<button class="danger" data-cancel="${e(active.id)}"${active.cancel_requested ? " disabled" : ""}>${active.cancel_requested ? "等待停止…" : "取消任务"}</button><button class="primary" disabled>采集中…</button>` : `<button class="primary" data-run="${p.id}">立即采集</button>`}</div></div><p>${e(p.keywords.join("；") || "指定来源采集")} · ${e(p.language_pairs.join(" / ") || "所有语言对")} · ${e(p.regions.join(" / ") || "所有地区")}</p><div class="plan-meta"><span>频率：每 ${p.interval_minutes} 分钟</span><span>每轮：${p.max_pages} 网页 / ${p.max_cases} 案例 / ${p.use_llm ? p.max_llm_calls : 0} 次 LLM</span><span>来源：${p.feed_urls.length} 个 RSS + ${p.page_urls.length} 个网址</span><span>下次：${p.enabled ? time(p.next_run) : "—"}</span></div>${active ? `<p class="run-live">${e(runProgress(active))}</p>` : ""}${p.schedule_error ? `<p class="danger">${e(p.schedule_error)}</p>` : ""}</article>`; }).join("") : empty("创建第一份采集计划","选择上方采集方式，可搜索公开来源，也可直接填写 RSS 或已知网页网址。")}</section>`;
+    return `<div class="actions collection-actions"><button type="button" class="primary" data-action="quick-collect">模型快速采集</button><button class="primary" data-action="new-plan" data-mode="ai">新建 AI 错译采集</button><button data-action="new-plan" data-mode="rules">新建免模型采集</button><button data-action="new-plan" data-mode="llm">新建 API 辅助采集</button></div>
+      <div class="help-box"><strong>模型快速采集：</strong>按数量或时间启动一次公开检索，不创建定时计划。网页可能无法读取，模型调用可能收费。<br>
+      <strong>AI 错译采集：</strong>预填中英检索词，关注 AI / MT / 人机混合；归属未知的候选保留待复核，不推断出错模型。可在计划中选择 API 辅助提取。<br>
+      <strong>免模型采集：</strong>公开 RSS / 网页 + 本地规则（含 HTML / Markdown 错误表格与标注字段），不调用大模型；未识别正文保留为线索。<br>
+      <strong>API 辅助提取：</strong>本地候选无效或不符合范围时，再调用已配置的大模型。两种方式均支持独立定时计划。<br>搜索不可用时，可先读取已验证（2026-09-29 实测可读）的加拿大语言门户专题正文；这是固定来源示例，未被规则识别的内容保留为线索。<div class="actions"><button data-action="new-plan" data-mode="source">用公开正文创建免模型计划</button></div><br>计划保存独立采集范围。开启定时后首次任务尽快执行，之后按间隔运行；关闭定时不会取消已经排队的任务。每轮保存设置快照，修改设置从新任务开始生效。</div><section class="panel">${plans.length ? plans.map(p => { const active = activeRun(runs, p.id); return `<article class="plan-card"><div class="top"><div class="pill-line"><h3>${e(p.name)}</h3>${badge(p.enabled ? "verified" : "pending",{verified:"定时已开启",pending:"仅手动运行"})}${p.use_llm ? `<span class="badge">API 辅助提取</span>` : `<span class="badge">免模型采集</span>`}${active ? badge(active.status,runNames) : ""}</div><div class="actions"><button data-plan="${p.id}">编辑</button><button data-clone-plan="${e(p.id)}">复制</button><button data-toggle-plan="${p.id}">${p.enabled ? "暂停定时" : "开启定时"}</button>${active ? `<button class="danger" data-cancel="${e(active.id)}"${active.cancel_requested ? " disabled" : ""}>${active.cancel_requested ? "等待停止…" : "取消任务"}</button><button class="primary" disabled>采集中…</button>` : `<button class="primary" data-run="${p.id}">立即采集</button>`}</div></div><p>${e(p.keywords.join("；") || "指定来源采集")} · ${e(p.language_pairs.join(" / ") || "所有语言对")} · ${e(p.regions.join(" / ") || "所有地区")}</p><div class="plan-meta"><span>频率：每 ${p.interval_minutes} 分钟</span><span>每轮：${p.max_pages} 网页 / ${p.max_cases} 案例 / ${p.use_llm ? p.max_llm_calls : 0} 次 LLM</span><span>来源：${p.feed_urls.length} 个 RSS + ${p.page_urls.length} 个网址</span><span>下次：${p.enabled ? time(p.next_run) : "—"}</span></div>${active ? `<p class="run-live">${e(runProgress(active))}</p>` : ""}${p.schedule_error ? `<p class="danger">${e(p.schedule_error)}</p>` : ""}</article>`; }).join("") : empty("创建第一份采集计划","选择上方采集方式，可搜索公开来源，也可直接填写 RSS 或已知网页网址。")}</section>`;
   }
   function sourceHelp(run) {
     if (!["queued", "running"].includes(run.status) && run.counts.leads && !run.counts.new_cases && !run.counts.duplicates) {
@@ -605,14 +633,15 @@ if (typeof document !== "undefined") {
     if (typeof TEKnowledge !== "undefined") TEKnowledge.cancelDetails();
     state.queue = null; state.activeCase = null;
     const s = state.boot?.settings || {};
-    const modelLabel = s.quick_collect_label || s.model || "gemini-helium（内置模型 · 联网全网搜索）";
-    const ready = s.quick_collect_ready !== false;
+    const demo = state.boot.storage === "memory";
+    const modelLabel = s.quick_collect_label || s.model || "尚未选择提取模型";
+    const ready = demo ? s.quick_collect_ready === true : Boolean(s.model);
     $("#editor-title").textContent = "模型快速采集";
     $("#editor-body").innerHTML = `<form id="quick-collect-form">
       <div class="help-box">
-        <div class="pill-line"><strong>当前采集模型：</strong><span>${e(modelLabel)}</span>${ready ? '<span class="badge verified">就绪</span>' : '<span class="badge pending">待配置密钥</span>'}</div>
-        <p class="form-note">无需填写关键词、网址或复杂规则。由当前模型自动全网搜索高价值真实错译案例，自动填充双语原文、错误分析、预防建议与来源引用；所有自动入库案例保持待复核状态，达到下方自动终止条件即刻停止。</p>
-        ${ready ? "" : '<div class="actions"><span class="muted">当前环境尚未配置 GEMINI_API_KEY（可在环境 Secrets 配置，或使用自定义提取模型）。</span><button type="button" data-action="quick-goto-settings">前往配置提取模型</button></div>'}
+        <div class="pill-line"><strong>当前采集模型：</strong><span>${e(modelLabel)}</span>${ready ? '<span class="badge">已选择</span>' : '<span class="badge pending">待配置</span>'}</div>
+        <p class="form-note">${demo ? "使用模型联网探索，结果仅保留到服务重启。" : "公开检索后读取正文，优先提取结构化案例；需要时将正文交给所选模型。每轮最多读取 20 页、调用模型 10 次，来源耗尽也会结束。"}模型调用可能收费。自动入库案例均待复核，达到时限后停止发起新请求。</p>
+        ${ready ? "" : '<div class="actions"><button type="button" data-action="quick-goto-settings">前往配置提取模型</button></div>'}
       </div>
       <h3>自动终止条件</h3>
       <div class="form-grid section-gap">
@@ -625,9 +654,10 @@ if (typeof document !== "undefined") {
           ${input("max_duration_minutes","最长运行时间（分钟，0.5–30）","2","number",'min="0.5" max="30" step="0.5" required')}
           <div class="actions section-gap"><span class="muted">快捷选择：</span><button type="button" data-quick-minutes="1">1 分钟</button><button type="button" data-quick-minutes="2">2 分钟</button><button type="button" data-quick-minutes="5">5 分钟</button><button type="button" data-quick-minutes="10">10 分钟</button></div>
         </div>
-        <div class="full">${input("topic","探索方向偏好（选填，留空则由模型全网自由探索）","","text",'maxlength="120" placeholder="可留空；例如：医疗、软件 i18n、日译中、LLM 幻觉"')}</div>
+        <div class="full">${input("topic","探索方向（选填，会用于公开检索，请勿输入敏感资料）","","text",'maxlength="120" placeholder="例如：软件 i18n、日译中、LLM 幻觉"')}</div>
+        <p class="form-note full">仅按数量时另设 10 分钟安全上限；仅按时间时最多收集 100 条。</p>
       </div>
-      <div class="form-footer"><button type="button" data-close="editor">取消</button><button type="submit" class="primary">开始模型快速采集</button></div>
+      <div class="form-footer"><button type="button" data-close="editor">取消</button><button type="submit" class="primary"${ready ? "" : " disabled"}>开始模型快速采集</button></div>
     </form>`;
     updateQuickCollectFields($("#quick-collect-form"));
     $("#editor").showModal();
@@ -730,7 +760,7 @@ if (typeof document !== "undefined") {
       {label:"跳转：05 运行记录", hint:"实时进度、错误明细与日志回跳", view:"runs"},
       {label:"跳转：06 提取模型", hint:"API 设置与单次连通性探针测试", view:"settings"},
       {label:"跳转：07 知识整理", hint:"研究活库、分类规则与核查清单导出", view:"knowledge"},
-      {label:"操作：当前模型快速全网采集", hint:"免填复杂规则，按时长或数量自动终止", action:"quick-collect"},
+      {label:"操作：模型快速采集", hint:"免填复杂规则，按时长或数量自动终止", action:"quick-collect"},
       {label:"操作：开始连续复核待办案例", hint:"进入待复核队列", action:"start-review"},
       {label:"操作：新建 AI 错译采集计划", hint:"预填 AI / MT 中英检索词", action:"new-ai-plan"},
       {label:"操作：运行数据库与契约只读自检", hint:"SQLite 完整性与规则支持核验", action:"verify-health"},
@@ -855,6 +885,7 @@ if (typeof document !== "undefined") {
       }
       else if (button.dataset.action === "clear-source-search") { $("#source-search input[name=query]").value = ""; locateSource(""); }
       else if (button.dataset.action === "start-review") { button.disabled = true; await startReview(); }
+      else if (button.dataset.action === "source-outcomes") await showSourceOutcomes();
       else if (button.dataset.action === "verify-health") {
         button.disabled = true;
         const checkResult = await api("/api/health/verify");
@@ -1028,13 +1059,13 @@ if (typeof document !== "undefined") {
         const topic = String(data.get("topic") || "").trim();
         await api("/api/quick-collect", "POST", {
           stop_mode: stopMode,
-          max_cases: maxCases,
-          max_duration_seconds: maxDurationSeconds,
+          max_cases: stopMode === "duration" ? 100 : maxCases,
+          max_duration_seconds: stopMode === "cases" ? 600 : maxDurationSeconds,
           topic,
         });
         state.editorDirty = false;
         $("#editor").close();
-        notice("模型快速采集已启动，达到设定条件后将自动终止。");
+        notice("模型快速采集已加入队列，可在运行记录中查看进度。");
         if (discardFilterDraft()) await navigate("runs");
       } else if (form.id === "plan-form") {
         const id = form.dataset.id, run = event.submitter?.name === "save-run";

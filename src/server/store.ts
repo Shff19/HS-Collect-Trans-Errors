@@ -1828,6 +1828,10 @@ export class MemoryStore {
   }
 
   enqueueQuickCollect(rawBody: Record<string, unknown>): RunRecord {
+    if ([...this.runs.values()].some((r) => r.plan_id === "__quick_model__" &&
+        (r.status === "queued" || r.status === "running"))) {
+      throw new HttpError(409, "已有快速采集任务排队或运行中。");
+    }
     const config = validateQuickCollectConfig(rawBody);
     const active = resolveActiveQuickModel(this.settings);
     if (!active.ready) {
@@ -1880,6 +1884,8 @@ export class MemoryStore {
         use_llm: true,
         provider: active.provider,
         model: active.model,
+        base_url: this.settings.base_url,
+        key_env: this.settings.key_env,
         ...config,
       },
     };
@@ -1922,7 +1928,15 @@ export class MemoryStore {
       max_duration_seconds: Number(snap.max_duration_seconds || 120),
       topic: String(snap.topic || ""),
     };
-    const active = resolveActiveQuickModel(this.settings);
+    const settings = { ...this.settings };
+    const active = resolveActiveQuickModel(settings);
+    if (!active.ready || active.provider !== snap.provider || active.model !== snap.model ||
+        settings.base_url !== snap.base_url || settings.key_env !== snap.key_env) {
+      throw new HttpError(409, "排队期间提取模型设置已变化，请重新启动采集。");
+    }
+    const customKey = settings.model
+      ? String(settings.secret || (settings.key_env ? process.env[settings.key_env] : "") || "").trim()
+      : "";
     const startMs = Date.now();
     const deadlineMs = startMs + config.max_duration_seconds * 1000;
     snap.started_ms = startMs;
@@ -1992,7 +2006,7 @@ export class MemoryStore {
         let roundRes;
         if (active.provider === "gemini") {
           const apiKey = String(
-            process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || process.env.API_KEY || this.settings.secret || "",
+            customKey || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || process.env.API_KEY || "",
           ).trim();
           roundRes = await runGeminiQuickSearchRound({
             model: active.model,
@@ -2004,13 +2018,10 @@ export class MemoryStore {
             signal: runController.signal,
           });
         } else {
-          const apiKey = String(
-            this.settings.secret || (this.settings.key_env ? process.env[this.settings.key_env] : "") || "",
-          ).trim();
           roundRes = await runOpenAiCompatQuickRound({
-            baseUrl: active.base_url || this.settings.base_url,
+            baseUrl: active.base_url || settings.base_url,
             model: active.model,
-            apiKey,
+            apiKey: customKey,
             roundIndex: roundsDone,
             topic: config.topic,
             targetBatch: batchSize,
