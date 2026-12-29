@@ -39,7 +39,7 @@ python -m unittest discover -s tests -v
 node --check web/app.js
 node --test tests/frontend.test.cjs
 node --check web/knowledge.js
-node --test --test-isolation=none tests/knowledge_frontend.test.cjs
+node --test tests/knowledge_frontend.test.cjs
 npm run build
 npm test
 python tests/browser_storage.py  # 可选：已安装 Playwright、Chrome 和 npm 依赖
