@@ -6,3 +6,6 @@ __pycache__/
 .test-artifacts/
 .browser-test/
 .idea/
+node_modules/
+.env
+.env.local

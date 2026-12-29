@@ -197,23 +197,24 @@ export function resolveActiveQuickModel(settings: {
     process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || process.env.API_KEY || "",
   ).trim();
 
-  // If user configured a custom Gemini model explicitly, use it through @google/genai
-  if (customModel && /^gemini-/i.test(customModel) && (geminiKey || customKey)) {
+  // A compatible gateway may serve Gemini too. Never forward a gateway
+  // credential to the native SDK just because of the model name.
+  if (customModel && /^gemini-/i.test(customModel) &&
+      /^https:\/\/generativelanguage\.googleapis\.com(?:\/|$)/i.test(settings.base_url)) {
     return {
       provider: "gemini",
       model: customModel,
       label: `${customModel}（联网全网搜索）`,
-      ready: true,
+      ready: Boolean(customKey || geminiKey),
     };
   }
 
-  // If user configured a custom non-Gemini OpenAI-compatible model with credentials
-  if (customModel && customKey && settings.base_url) {
+  if (customModel) {
     return {
       provider: "openai_compat",
       model: customModel,
       label: `${customModel}（已配置提取模型 + 公开检索）`,
-      ready: true,
+      ready: Boolean(customKey && settings.base_url),
       base_url: settings.base_url,
     };
   }
@@ -626,6 +627,7 @@ export async function runOpenAiCompatQuickRound(options: {
   try {
     const res = await fetch(endpoint, {
       method: "POST",
+      redirect: "error",
       signal: options.signal,
       headers: {
         "Content-Type": "application/json",

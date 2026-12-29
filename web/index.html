@@ -181,10 +181,11 @@ html body .topbar-lg .t-lg.hs-brand-heading::before { content: none; }
       <button data-view="settings">提取模型<span>06</span></button>
       <button data-view="knowledge">知识整理<span>07</span></button>
     </nav>
-    <div class="sidebar-foot"><span class="local-dot"></span>本机存储 · 单用户<br><small id="version">正在连接…</small></div>
+    <div class="sidebar-foot"><span class="local-dot"></span>本机工作台 · 单用户<br><small id="version">正在连接…</small></div>
   </aside>
   <main>
     <header class="page-header"><div><p class="eyebrow">TRANSLATION ERROR OBSERVATORY</p><h1 id="page-title">概览</h1></div><div class="header-actions"><span id="worker-state" class="muted"></span><button id="open-jump" type="button" title="快捷指令与视图跳转（Ctrl+K）">快捷跳转 <kbd>Ctrl+K</kbd></button><button id="refresh">刷新</button><button id="quick-collect" type="button" data-action="quick-collect" class="primary">模型快速采集</button><button id="new-plan" data-mode="rules">＋ 新建采集计划</button></div></header>
+    <div id="demo-warning" class="help-box" role="status" hidden>临时演示包含示例案例。重启服务后修改会丢失，联网和模型调用仍可能收费。正式记录请用 start.cmd 或 python run.py 打开 SQLite 工作台。</div>
     <div id="notice" role="status" aria-live="polite" hidden></div>
     <div id="content" aria-busy="true"><div class="workspace-loading" role="status" aria-label="正在连接本地工作台"></div></div>
   </main>

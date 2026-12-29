@@ -1,9 +1,6 @@
 # AGENTS.md · Translation Errors
 
-> 现役目录 `12_translation_errors`，展示名 Translation Errors；2026-11-05 更名提纲及旧路径见 [路径迁移对照](../PATH-MIGRATION.md)，细节见 CHANGELOG.md。
-
-
-跨目录约定见 `../AGENTS.md`。改动细节写在 `CHANGELOG.md`。
+> 独立仓库版。正式入口为 `python run.py` / `start.cmd`，TypeScript 为独立的临时内存演示。两者共享 `web/`，须通过 `/api/bootstrap` 明示存储方式。改动细节写在 `CHANGELOG.md`。
 
 ## 产品与风格
 
@@ -43,6 +40,9 @@ node --check web/app.js
 node --test tests/frontend.test.cjs
 node --check web/knowledge.js
 node --test --test-isolation=none tests/knowledge_frontend.test.cjs
+npm run build
+npm test
+python tests/browser_storage.py  # 可选：已安装 Playwright、Chrome 和 npm 依赖
 ```
 
 真实入口与测试说明见 `README.md`。更改现有 schema、导出契约或数据恢复流程前先确认。
@@ -51,6 +51,7 @@ node --test --test-isolation=none tests/knowledge_frontend.test.cjs
 
 | 日期 | 版本 | 提纲 |
 |---|---|---|
+| 2026-12-29 | 未发布 | 恢复 SQLite 工作台与原启动器，保留内存演示，新增一次性受限采集和按来源统计 |
 | 2026-12-25 | 未发布 | 知识近似分组按字符三元组筛选候选，减少复核时的重复比较 |
 | 2026-12-18 | 未发布 | 快速配置 API；正文、语义 QA、探针及截图识别统一端点适配 |
 | 2026-12-15 | 1.4.0 | 语义层质检轨（GEMBA-MQM 裁判 + 本机/HTTPS 神经 QE 桥接与双轨对照）、主动多模型分歧对抗探针、受控 PDF 论文表格提取与错译截图 OCR 补盲 |

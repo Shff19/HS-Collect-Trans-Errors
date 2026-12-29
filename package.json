@@ -8,7 +8,7 @@
     "start": "tsx server.ts",
     "build": "tsc --noEmit",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/server/rulesEngine.test.ts src/server/collector.test.ts src/server/quickCollect.test.ts"
+    "test": "tsx --test src/server/rulesEngine.test.ts src/server/collector.test.ts src/server/quickCollect.test.ts src/server/routes.test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.12.0",

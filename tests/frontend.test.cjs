@@ -57,6 +57,38 @@ function start(fetchOverride, confirmResult=true, includeKnowledge=false) {
   cancel:id => { let prevented = false; handlers.cancel({target:{id},preventDefault() { prevented = true; }}); return prevented; }};
 }
 
+test("a temporary demo cannot claim durability even after changing views", async () => {
+  const app = start(url => url === "/api/bootstrap" ? response({...boot,storage:"memory"}) : undefined);
+  await tick();
+  assert.match(app.nodes.get("#version").textContent, /重启清空/);
+  assert.equal(app.nodes.get("#demo-warning").hidden, false);
+  await app.click({view:"plans"});
+  assert.equal(app.nodes.get("#demo-warning").hidden, false);
+});
+
+test("source conversion runs on request only and escapes the displayed domain", async () => {
+  const app = start(url => url === "/api/bootstrap" ? response({...boot,storage:"sqlite"})
+    : url === "/api/analytics/sources" ? response({total:1,items:[{host:"<bad>",pages:3,with_cases:2,verified:1}]}) : undefined);
+  await tick();
+  assert.equal(app.requests.some(r => r.url === "/api/analytics/sources"),false);
+  await app.click({action:"source-outcomes"});
+  const html = app.nodes.get("#source-outcomes").innerHTML;
+  assert.match(html,/33\.3%/);
+  assert.match(html,/&lt;bad&gt;/);
+});
+
+test("quick collection ignores hidden inputs and keeps the session token", async () => {
+  for (const [mode, cases, seconds] of [["duration",100,90],["cases",7,600],["either",7,90]]) {
+    const app = start(url => url === "/api/bootstrap" ? response({...boot,storage:"sqlite",settings:{model:"local-test"}}) : undefined);
+    await tick();
+    assert.equal(app.nodes.get("#demo-warning").hidden,true);
+    await app.submit(form("quick-collect-form",{stop_mode:mode,max_cases:"7",max_duration_minutes:"1.5",topic:" 软件 "}));
+    const {options} = app.requests.find(r => r.url === "/api/quick-collect");
+    assert.deepEqual(JSON.parse(options.body),{stop_mode:mode,max_cases:cases,max_duration_seconds:seconds,topic:"软件"});
+    assert.equal(options.headers["X-TE-Token"],"session");
+  }
+});
+
 test("failed bootstrap can recover through the refresh button", async () => {
   let failed = true;
   const app = start(url => {
